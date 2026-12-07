@@ -1,0 +1,17 @@
+# CPU-friendly core for preprocessing, analysis, and synthetic pipeline tests.
+numpy==1.26.4
+pandas==2.2.3
+scipy==1.14.1
+scikit-learn==1.5.2
+statsmodels==0.14.4
+pyarrow==18.1.0
+PyYAML==6.0.2
+datasets==3.1.0
+tokenizers==0.19.1
+
+# Model/GPU stack is installed separately following docs/GPU_SETUP.md.
+# transformers==4.43.3
+# accelerate==0.34.2
+# peft==0.12.0
+# safetensors==0.4.4
+# torch is selected for the target CUDA driver / platform.

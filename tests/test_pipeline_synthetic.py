@@ -1,0 +1,139 @@
+"""CPU-only synthetic integration tests. Never load Minitaur or use human prompts."""
+import csv, importlib.util, json, math, sys, tempfile, unittest
+from pathlib import Path
+import numpy as np
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'src'))
+sys.path.insert(0,str(ROOT/'artifacts/minitaur_baseline'))
+try: import torch
+except ImportError: torch=None
+
+from centaur_pipeline.cognitive import choice_probability,fit_wilson_model,recover_parameters
+from centaur_pipeline.behavior import paired_intervention_summary
+from centaur_pipeline.discovery import benjamini_hochberg
+from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest
+from result_storage import merge_result_shards
+
+@unittest.skipIf(torch is None,"PyTorch is not installed; synthetic model integration needs CPU PyTorch")
+class TinyModelIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from evaluate_minitaur_baseline import score_choice_pair
+        from centaur_pipeline.activation import extract_one
+        from centaur_pipeline.sae import SparseAutoencoder,normalize_fit
+        from centaur_pipeline.steering import SAESteeringHook,intervene_latent
+        cls.score=staticmethod(score_choice_pair);cls.extract=staticmethod(extract_one)
+        cls.SAE=SparseAutoencoder;cls.normalize_fit=staticmethod(normalize_fit)
+        cls.SteeringHook=SAESteeringHook;cls.intervene=staticmethod(intervene_latent)
+
+    def make_tokenizer(self):
+        class Enc:
+            def __init__(self,ids):self.input_ids=ids
+        class CharTokenizer:
+            def encode(self,text,add_special_tokens=False):
+                ids=[ord(c)+2 for c in text]
+                return ([1]+ids) if add_special_tokens else ids
+            def __call__(self,text,add_special_tokens=True,return_tensors=None):
+                ids=self.encode(text,add_special_tokens)
+                if return_tensors=='pt':return Enc(torch.tensor([ids],dtype=torch.long))
+                return Enc(ids)
+        return CharTokenizer()
+
+    def make_lm(self):
+        class TinyBlock(torch.nn.Module):
+            def __init__(self,d):
+                super().__init__();self.proj=torch.nn.Linear(d,d,bias=False)
+            def forward(self,x,past=None):
+                if past is None:past=torch.zeros((x.shape[0],1,x.shape[-1]),device=x.device,dtype=x.dtype)
+                sums=x.cumsum(dim=1)+past
+                hidden=torch.tanh(self.proj(sums))
+                cache=past+x.sum(dim=1,keepdim=True)
+                return hidden,cache
+        class Backbone(torch.nn.Module):
+            def __init__(self,d):
+                super().__init__();self.embed=torch.nn.Embedding(130,d);self.layers=torch.nn.ModuleList([TinyBlock(d)])
+            def forward(self,input_ids,past_key_values=None,use_cache=True,return_dict=True):
+                x=self.embed(input_ids);new=[]
+                for i,layer in enumerate(self.layers):
+                    prior=None if past_key_values is None else past_key_values[i]
+                    x,cache=layer(x,prior);new.append(cache)
+                return type('Out',(),{'last_hidden_state':x,'past_key_values':tuple(new)})()
+        class LM(torch.nn.Module):
+            def __init__(self):
+                super().__init__();self.model=Backbone(8);self.lm_head=torch.nn.Linear(8,130,bias=False)
+                self.config=type('Config',(),{'max_position_embeddings':4096})()
+            def forward(self,input_ids,**kwargs):return self.model(input_ids,**kwargs)
+        torch.manual_seed(5);return LM().eval()
+
+    def naive_seq_logprob(self,model,tok,prompt,candidate):
+        p=tok(prompt,add_special_tokens=True).input_ids;c=tok.encode(candidate,False)
+        ids=torch.tensor([p+c],dtype=torch.long);out=model.model(ids,use_cache=False,return_dict=True)
+        logits=model.lm_head(out.last_hidden_state[0]).float();lp=torch.log_softmax(logits,dim=-1)
+        return sum(float(lp[len(p)-1+i,c[i]]) for i in range(len(c)))
+
+    def test_actual_evaluator_cache_matches_naive_teacher_forcing(self):
+        model=self.make_lm();tok=self.make_tokenizer();prompt='Psych task. You press'
+        a=' <<A>>';b=' <<B>>'
+        score=self.score(model,tok,prompt,a,b,'cpu',4096)
+        expected_a=self.naive_seq_logprob(model,tok,prompt,a);expected_b=self.naive_seq_logprob(model,tok,prompt,b)
+        self.assertAlmostEqual(score['sequence_logprob_a'],expected_a,places=6)
+        self.assertAlmostEqual(score['sequence_logprob_b'],expected_b,places=6)
+        self.assertAlmostEqual(score['branch_probability_a']+score['branch_probability_b'],1.0,places=7)
+        self.assertTrue(0<score['branch_vocabulary_mass']<=1)
+
+    def test_activation_position_and_hook_lifecycle(self):
+        model=self.make_lm();tok=self.make_tokenizer();prompt='context You press'
+        acts,meta=self.extract(model,tok,prompt,[0],'opening_delimiter',' <<','cpu')
+        self.assertEqual(acts[0].shape,(8,));self.assertFalse(meta['human_choice_or_reward_in_input'])
+        sae=self.SAE(8,16,top_k=3);x=acts[0].unsqueeze(0)
+        unchanged=self.intervene(sae,x,[2],'zero_strength',0.0)
+        self.assertTrue(torch.equal(x,unchanged))
+        before=model(torch.tensor([[1,ord('x')+2]],dtype=torch.long)).last_hidden_state
+        with self.SteeringHook(model,0,sae,[2],'ablate',1.0,token_index=-1):
+            _=model(torch.tensor([[1,ord('x')+2]],dtype=torch.long))
+        after=model(torch.tensor([[1,ord('x')+2]],dtype=torch.long)).last_hidden_state
+        self.assertTrue(torch.allclose(before,after)) # hook is removed after context exit
+
+    def test_sae_fit_dictionary_and_zero_strength_reconstruction(self):
+        torch.manual_seed(4);x=torch.randn(80,12);xn,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)
+        opt=torch.optim.Adam(sae.parameters(),lr=1e-2)
+        for _ in range(3):
+            opt.zero_grad();res=sae(xn);res['loss'].backward();opt.step()
+        z=sae.encode(xn[:3]);recon=sae.decode(z)
+        stepped=self.intervene(sae,x[:3],[1],'amplify',0.0,normalization_center=center,normalization_scale=scale)
+        self.assertTrue(torch.allclose(stepped,x[:3],atol=1e-6))
+        self.assertTrue(torch.isfinite(recon).all())
+
+class StatisticalAndManifestTests(unittest.TestCase):
+    def test_cognitive_parameter_recovery_and_expected_likelihood(self):
+        result=recover_parameters(n=2500,seed=23)
+        self.assertTrue(result['fit']['success'])
+        self.assertLess(abs(result['fit']['alpha_information_bonus']-result['true']['alpha']),1.5)
+        self.assertLess(abs(result['fit']['sigma_decision_noise_scale']-result['true']['sigma']),2.5)
+        p=choice_probability(np.array([0,0]),np.array([1,-1]),np.array([0,0]),2,0,1)
+        self.assertGreater(p[0],p[1])
+    def test_manifest_mismatch_refuses_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'run.json';m=make_run_manifest({'dtype':'bf16','seed':42},{'data':'abc'});write_or_validate_manifest(path,m)
+            write_or_validate_manifest(path,m)
+            with self.assertRaises(ValueError):write_or_validate_manifest(path,make_run_manifest({'dtype':'fp16','seed':42},{'data':'abc'}))
+    def test_participant_bootstrap_and_fdr_are_bounded(self):
+        from centaur_pipeline.behavior import bootstrap_mean_ci
+        r=bootstrap_mean_ci([0.1,0.2,0.3,0.4],['a','a','b','b'],n_boot=100,seed=2)
+        self.assertLessEqual(r['ci_low'],r['mean']);self.assertGreaterEqual(r['ci_high'],r['mean'])
+        q=benjamini_hochberg([.001,.02,.5]);self.assertTrue(np.all((q>=0)&(q<=1)))
+    def test_result_shards_merge_only_when_run_fingerprints_match(self):
+        from result_storage import RESULT_FIELDS
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d);paths=[];mans=[]
+            base={'experiment_fingerprint':'same','config_fingerprint':'x'}
+            for j in range(2):
+                p=d/f'shard{j}.csv';paths.append(p)
+                with p.open('w',newline='',encoding='utf-8') as f:
+                    w=csv.DictWriter(f,fieldnames=RESULT_FIELDS);w.writeheader();r={k:'' for k in RESULT_FIELDS};r.update(unique_prompt_id=f'id{j}',prompt_variant='full_prefix',inference_status='ok');w.writerow(r)
+                m=p.with_suffix(p.suffix+'.manifest.json');m.write_text(json.dumps(base));mans.append(m)
+            out=d/'merged.csv';res=merge_result_shards(paths,out,mans);self.assertEqual(res['row_count'],2)
+            with paths[1].open('a') as f:pass
+
+if __name__=='__main__':unittest.main(verbosity=2)

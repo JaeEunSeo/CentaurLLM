@@ -1,0 +1,67 @@
+"""SAE latent interventions implemented as residual-stream forward hooks."""
+from __future__ import annotations
+import torch
+
+def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_value=None, replacement=None,
+                     normalization_center=None, normalization_scale=None, seed=42):
+    """Modify chosen SAE latents and add decoder delta to original activation.
+
+    Reconstruction error is preserved by h' = h + D(z' - z), after converting
+    normalized SAE coordinates back into residual units with the saved scale.
+    `strength` for amplify/suppress is a multiplicative factor; clamp uses an
+    explicit validation-derived percentile value supplied as `clamp_value`.
+    """
+    orig_shape=x.shape;h=x.reshape(-1,x.shape[-1])
+    center=torch.zeros(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_center is None else normalization_center.to(h)
+    scale=torch.ones(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_scale is None else normalization_scale.to(h)
+    xn=(h-center)/scale;z=sae.encode(xn);znew=z.clone(); ids=torch.as_tensor(feature_ids,dtype=torch.long,device=z.device)
+    if ids.numel()==0:raise ValueError("At least one target feature is required")
+    if torch.any(ids<0) or torch.any(ids>=z.shape[-1]):raise IndexError("Feature ID is out of bounds")
+    if mode=="amplify":znew[:,ids]=z[:,ids]*(1.0+float(strength))
+    elif mode=="suppress":znew[:,ids]=z[:,ids]*(1.0-float(strength))
+    elif mode in {"ablate","suppress_to_zero"}:znew[:,ids]=0
+    elif mode=="clamp_positive":
+        if clamp_value is None:raise ValueError("clamp_positive requires a validation-derived clamp_value")
+        znew[:,ids]=torch.clamp(z[:,ids],min=float(clamp_value))
+    elif mode=="replace":
+        if replacement is None:raise ValueError("replace requires replacement latent values")
+        znew[:,ids]=torch.as_tensor(replacement,device=z.device,dtype=z.dtype)
+    elif mode=="reconstruction_only":return (center+scale*sae.decode(z)).reshape(orig_shape)
+    elif mode in {"none","zero_strength"}:
+        if strength!=0:raise ValueError("none/zero_strength control requires strength=0")
+        return x
+    elif mode=="random_feature":
+        gen=torch.Generator(device=z.device).manual_seed(int(seed))
+        candidates=torch.tensor([i for i in range(z.shape[-1]) if i not in set(ids.tolist())],device=z.device,dtype=torch.long)
+        if not len(candidates):raise ValueError("No non-target feature available for random-feature control")
+        random_id=int(candidates[torch.randint(len(candidates),(1,),generator=gen,device=z.device)])
+        znew[:,random_id]=0
+    elif mode=="matched_random_feature":
+        gen=torch.Generator(device=z.device).manual_seed(int(seed))
+        candidates=torch.tensor([i for i in range(z.shape[-1]) if i not in set(ids.tolist())],device=z.device,dtype=torch.long)
+        if not len(candidates):raise ValueError("No non-target feature available for matched random-feature control")
+        random_id=int(candidates[torch.randint(len(candidates),(1,),generator=gen,device=z.device)])
+        znew[:,random_id]=z[:,random_id]*(1.0-float(strength))
+    else:raise ValueError(f"Unknown intervention mode: {mode}")
+    delta=scale*(sae.decode(znew)-sae.decode(z))
+    return (h+delta).reshape(orig_shape)
+
+class SAESteeringHook:
+    def __init__(self,model,layer_index,sae,feature_ids,mode="amplify",strength=0.0,token_index=-1,**kwargs):
+        self.model=model;self.layer_index=layer_index;self.sae=sae;self.feature_ids=feature_ids
+        self.mode=mode;self.strength=strength;self.token_index=token_index;self.kwargs=kwargs;self.handle=None
+    def __enter__(self):
+        blocks=getattr(getattr(self.model,"model",None),"layers",None)
+        if blocks is None:raise TypeError("Model must expose model.model.layers")
+        if not 0<=self.layer_index<len(blocks):raise IndexError("layer_index out of range")
+        def hook(_module,_inputs,output):
+            hidden=output[0] if isinstance(output,tuple) else output
+            idx=self.token_index if self.token_index>=0 else hidden.shape[1]+self.token_index
+            if not 0<=idx<hidden.shape[1]:raise IndexError("token_index out of range for this forward pass")
+            changed=hidden.clone();changed[:,idx,:]=intervene_latent(self.sae,hidden[:,idx,:],self.feature_ids,
+                self.mode,self.strength,**self.kwargs)
+            return (changed,*output[1:]) if isinstance(output,tuple) else changed
+        self.handle=blocks[self.layer_index].register_forward_hook(hook);return self
+    def __exit__(self,exc_type,exc,tb):
+        if self.handle is not None:self.handle.remove();self.handle=None
+        return False
