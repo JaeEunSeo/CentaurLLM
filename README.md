@@ -1,96 +1,61 @@
-# Psych-101/201 bandit activation steering
+# CentaurLLM: Exploration/Exploitation Representation Pipeline
 
-## Research question
+This repository contains code for a proposed behavioral-representation study of the frozen Minitaur model on Wilson et al.'s Horizon Task. The pipeline is intended to discover SAE features associated with exploration-related choice behavior and test prespecified feature interventions. It is a development repository: no Minitaur inference, real activation extraction, SAE result, steering effect, or final cognitive fit is claimed here.
 
-Can a sparse feature in Minitaur/Centaur activations be associated with
-exploration, and does adding that feature direction make the model choose a
-less-known arm when its current reward beliefs favor exploitation?
+## Research design
 
-## Data source and first step
+The primary task is the Wilson Horizon Task extracted from Psych-201. The primary behavioral evaluation uses first free choice after forced sampling. More-informative-arm choice in unequal-information conditions and lower-observed-mean choice in equal-information conditions are behavioral measures; neither is a definitive exploration label. Directed and random exploration are interpreted through condition contrasts and theory-based modeling.
 
-The public Hugging Face datasets are:
+The pipeline preserves the prior seed-42 participant-group splits and Minitaur revision. Exact duplicate contexts across splits should be removed using the local exclusion manifest before downstream runs. Split membership and participant data are not in this public code snapshot.
 
-- Psych-101: `marcelbinz/Psych-101`, 60,092 participant transcripts, about
-  859 MB. Its fields include `text`, `experiment`, and `participant`.
-- Psych-201: `marcelbinz/Psych-201`, about 541 MB, 208,000 rows, with additional
-  `study`, `is_psych101`, and `is_psych101_test` fields.
+## Repository layout
 
-The best first candidate for a Kalman-filter analysis is the **drifting
-four-armed bandit**: the arm values change over time, which is the setting a
-Kalman belief update is designed to represent. The Centaur paper reports this
-task and gives an example transcript with four arms and point feedback.
+- `src/centaur_pipeline/`: activation, SAE, dictionary, feature association, steering, behavior, cognitive fitting, provenance utilities.
+- `scripts/`: context assembly, baseline analysis, activation shard extraction/assembly, SAE training, dictionary export, feature discovery, steering, paired behavioral analysis, and Wilson model fitting.
+- `artifacts/minitaur_baseline/`: prior tokenizer/baseline evaluator and synthetic helper tests.
+- `artifacts/horizon_preprocessing/`: code and source references only. Participant data and generated reports remain local.
+- `tests/`: CPU synthetic integration tests; no Minitaur weights are loaded.
+- `docs/`: proposal, methods, dataset/split contract, setup, artifacts, roadmap, validation, implementation, and team handoff.
 
-Run the discovery script in an internet-enabled Python/Colab environment:
+## Safe installation and synthetic validation
 
 ```bash
-python -m pip install -r requirements.txt
-python discover_bandit_tasks.py --out artifacts/task_candidates
+python3 -m venv .venv-pipeline
+source .venv-pipeline/bin/activate
+python -m pip install -r requirements-pipeline.txt
+python -m pip install torch
+python -m compileall -q src scripts artifacts/minitaur_baseline artifacts/horizon_preprocessing tests
+python -m unittest discover -s tests -v
+PYTHONPATH=artifacts/minitaur_baseline python -m unittest test_choice_probability test_prompt_variants test_result_storage -v
 ```
 
-It downloads Psych-201 through Hugging Face and writes a task/experiment
-candidate table with example transcript snippets. The transcript format is
-task-specific, so this audit must identify the exact experiment before reward
-and option parsing is finalized. The Kalman script only accepts four-option transcripts with four distinct
-choice keys and repeated point-feedback lines. By default, it fits parameters
-on records not marked as Psych-101 test participants and evaluates held-out
-records. It writes trial-level labels and a model summary as CSV/JSON. Inspect
-parsed rows and verify the task assumptions before treating those labels as
-psychological ground truth. Supply the exact experiment identifier (or a
-distinctive substring) copied from `task_candidates.csv`:
+The `tests/` suite uses a tiny synthetic causal LM and synthetic tensors only. Data-backed preprocessing tests require the user's locally hydrated Psych-201 outputs. The current Mac environment's existing `.venv` has a NumPy/BLAS loader issue; a separate `.venv-pipeline` was used for successful CPU synthetic tests. See [`docs/VALIDATION_STATUS.md`](docs/VALIDATION_STATUS.md).
 
-```bash
-python fit_kalman_labels.py --experiment '<experiment identifier>' --out artifacts/kalman
-```
+The successful local Python 3.11 CPU test environment is recorded in [`requirements-test-macos-py311.lock`](requirements-test-macos-py311.lock). This platform lock is not the Linux/CUDA model environment lock.
 
-To restrict the listing to records marked as part of Psych-101:
+## Research execution order
 
-```bash
-python discover_bandit_tasks.py --psych101-only --out artifacts/psych101_candidates
-```
+Read [`docs/TEAM_HANDOFF.md`](docs/TEAM_HANDOFF.md), [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md), and [`docs/ARTIFACT_CONTRACTS.md`](docs/ARTIFACT_CONTRACTS.md) before launching runs. The expected order is baseline → prompt-only activations → SAE → dictionary → discovery/validation → frozen feature selection → paired steering → behavioral summary → cognitive fitting. GPU-specific instructions are in [`docs/GPU_SETUP.md`](docs/GPU_SETUP.md).
 
-## Planned analysis (not yet run)
+Baseline scoring reports both first-branch restricted choice probability and normalized full-sequence probability. These are project-defined metrics, distinct from the official Centaur completion-loss evaluation. Activation and result files contain participant-linked or model-internal data; keep them in approved private storage. Do not commit participant data, transcripts, prompts, split tables, pilot contexts, weights, tensors, checkpoints, caches, environment files, or secrets.
 
-1. Select the exact drifting four-armed bandit experiment and verify the
-   transcript parser against several rows and the source study's task rules.
-2. Fit a group-level Kalman belief model to participant sequences. Use its
-   posterior expected arm values and
-   uncertainty/information bonus to label exploitation-favoring and
-   exploration-favoring decision contexts. Compare with an RL/softmax baseline.
-3. Extract Minitaur/Centaur residual-stream activations at a preregistered
-   decision-token position. Fit a sparse autoencoder on training-participant
-   activations and identify candidate latents using held-out prediction of the
-   Kalman-derived labels, controlling for arm, reward history, trial number,
-   and response-token identity.
-4. Inject the selected latent decoder direction only at the decision position.
-   Compare no-steering, positive/negative steering, and matched random-direction
-   controls on held-out participants and held-out decision contexts.
-5. Report changes in choice probabilities, exploration rate, cumulative reward,
-   Kalman-model parameters, and prompt-level uncertainty intervals.
+## Model and reproducibility
 
-The Kalman model must match the selected task's reward-generating process. A
-stationary Bernoulli bandit would need a different belief update; a Kalman
-filter should not be applied to every bandit task by default. “Exploration” also
-needs an operational definition fixed before examining steering outcomes.
+- Model: `marcelbinz/Llama-3.1-Minitaur-8B`
+- Revision: `7e784a8933931f4e8a6954aa0d8dae5f5b0b764d`
+- Seed: 42 (existing task split/analysis default; do not silently change)
+- Run manifests: include configuration and input fingerprints; resumptions reject incompatible manifests.
 
-## Current execution status
+Gated model access must be obtained through the user's Hugging Face account. No credentials are stored here. Actual model loading and all GPU-scale work are marked `GPU_TEST_REQUIRED` until executed on the target server.
 
-The task-discovery and Kalman-analysis scripts are ready, but no dataset or
-model run has completed in this workspace. SAE training, activation extraction,
-and steering injection are not included yet; they depend on validating the
-selected task and having the model runtime available. The current runtime cannot resolve external hosts (Hugging Face
-download attempts fail at DNS), has no PyTorch/Transformers installation, and
-has about 5.8 GB free RAM. That is insufficient to load an 8B model here, much
-less the 70B Centaur model. No empirical steering or Kalman results are reported
-in this project yet.
+## Documentation
 
-Use Google Colab with a GPU (T4 or better) for Minitaur 8B. In Colab, the
-discovery script downloads Psych-201 automatically. To download by browser, open
-the dataset page and use **Files and versions**:
-
-- Psych-201: <https://huggingface.co/datasets/marcelbinz/Psych-201>
-- Psych-101: <https://huggingface.co/datasets/marcelbinz/Psych-101>
-- Minitaur 8B model: <https://huggingface.co/marcelbinz/Llama-3.1-Minitaur-8B>
-
-For the full experiment, keep the raw dataset and model weights in the Colab
-runtime/Drive and run the analysis there; copying the entire model to this
-workspace is not necessary.
+- [Research proposal](docs/RESEARCH_PROPOSAL.md)
+- [Methodology](docs/METHODOLOGY.md)
+- [Roadmap](docs/PROJECT_ROADMAP.md)
+- [Dataset and split](docs/DATASET.md)
+- [GPU setup](docs/GPU_SETUP.md)
+- [Experiment guide / team handoff](docs/TEAM_HANDOFF.md)
+- [Artifact contracts](docs/ARTIFACT_CONTRACTS.md)
+- [Implementation report](docs/IMPLEMENTATION_REPORT.md)
+- [Validation status](docs/VALIDATION_STATUS.md)
