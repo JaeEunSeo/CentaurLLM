@@ -55,11 +55,20 @@ def main():
     with a.baseline.open(encoding="utf-8", newline="") as f:
         baselines = {(r["unique_prompt_id"], r["prompt_variant"]): r for r in csv.DictReader(f)}
     variant_column = VARIANTS[a.prompt_variant]
-    selected = [r for r in contexts.values() if (r["unique_prompt_id"], a.prompt_variant) in baselines]
+    selected = [r for r in contexts.values() if r.get("split") == "Final Steering Evaluation"
+                and str(r.get("is_psych101_test", "")).lower() not in {"true", "1", "yes"}
+                and str(r.get("is_exact_test_provenance_transcript", "")).lower() not in {"true", "1", "yes"}
+                and (r["unique_prompt_id"], a.prompt_variant) in baselines]
     if a.limit:
         selected = selected[:a.limit]
     if not selected:
-        raise ValueError("No contexts overlap the baseline output; refusing to create empty results")
+        raise ValueError("No eligible Final Steering Evaluation contexts overlap the baseline; refusing empty or non-held-out steering")
+    for r in selected:
+        b=baselines[(r["unique_prompt_id"],a.prompt_variant)]
+        if b.get("model_id")!=a.model_id or b.get("model_revision")!=a.revision:
+            raise ValueError(f"Baseline model/revision mismatch for {r['unique_prompt_id']}")
+        if b.get("split")!="Final Steering Evaluation":
+            raise ValueError(f"Baseline row is not final evaluation data: {r['unique_prompt_id']}")
 
     ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
     conf = ckpt["config"]
@@ -89,6 +98,8 @@ def main():
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "context_ids": [r["unique_prompt_id"] for r in selected]}
     manifest_path = a.output.with_suffix(a.output.suffix + ".run.json")
+    if a.output.exists() and a.output.stat().st_size and not manifest_path.exists():
+        raise ValueError("Existing steering result has no run manifest; select a new output path to prevent mixed runs")
     manifest = {**run_info, "fingerprint": fingerprint(run_info)}
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
         raise ValueError("Existing steering output manifest differs; choose a new output file")
@@ -113,14 +124,26 @@ def main():
                 b = baselines[key]
                 base_p = float(b["arm_a_branch_probability_restricted"])
                 p_a = float(score["branch_probability_a"])
+                label_a, label_b = r["arm_a_original_label"], r["arm_b_original_label"]
+                human = r["target_human_choice"]
+                more = r.get("more_informative_arm") or ""
+                lower = r.get("lower_observed_mean_arm") or ""
+                choice = label_a if p_a >= float(score["branch_probability_b"]) else label_b
+                human_p = p_a if human == label_a else float(score["branch_probability_b"]) if human == label_b else None
                 row = {k: "" for k in fields}
                 row.update({"unique_prompt_id": r["unique_prompt_id"], "experiment_id": r.get("experiment_id"),
                     "participant_group_id": r.get("participant_group_id"), "split": r.get("split"),
                     "horizon": r.get("horizon"), "information_condition": r.get("information_condition"),
-                    "human_choice": r.get("target_human_choice"), "arm_a_original_label": r.get("arm_a_original_label"),
-                    "arm_b_original_label": r.get("arm_b_original_label"),
+                    "human_choice": human, "minitaur_choice": choice, "minitaur_choice_branch": choice,
+                    "arm_a_original_label": label_a, "arm_b_original_label": label_b,
                     "arm_a_logit_at_branch": score["branch_logit_a"], "arm_b_logit_at_branch": score["branch_logit_b"],
                     "arm_a_branch_probability_restricted": p_a, "arm_b_branch_probability_restricted": score["branch_probability_b"],
+                    "human_choice_branch_probability": human_p,
+                    "human_choice_branch_nll": -math.log(max(human_p, 1e-300)) if human_p is not None else "",
+                    "more_informative_arm": more,
+                    "more_informative_arm_branch_probability": p_a if more == label_a else (score["branch_probability_b"] if more == label_b else ""),
+                    "lower_observed_mean_arm": lower,
+                    "lower_observed_mean_arm_branch_probability": p_a if lower == label_a else (score["branch_probability_b"] if lower == label_b else ""),
                     "choice_branch_vocabulary_mass": score["branch_vocabulary_mass"],
                     "arm_a_sequence_logprob": score["sequence_logprob_a"], "arm_b_sequence_logprob": score["sequence_logprob_b"],
                     "arm_a_sequence_choice_probability": score["sequence_probability_a"], "arm_b_sequence_choice_probability": score["sequence_probability_b"],

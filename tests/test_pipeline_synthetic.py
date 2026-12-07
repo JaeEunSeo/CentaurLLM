@@ -149,6 +149,19 @@ class StatisticalAndManifestTests(unittest.TestCase):
         self.assertGreater(out[0]['discovery_cluster_bootstrap_ci_high'],out[0]['discovery_r'])
         meta.loc[0,'split']='Final Steering Evaluation'
         with self.assertRaises(ValueError):discover_feature_associations(np.ones((60,1)),meta,outcomes=('y',),nuisance=())
+    def test_paired_behavior_summary_requires_final_split_and_keeps_proxy_note(self):
+        from centaur_pipeline.behavior import summarize_paired_rows
+        row={'split':'Final Steering Evaluation','participant_group_id':'p1','human_choice':'A',
+          'arm_a_original_label':'A','arm_b_original_label':'B','baseline_probability':.4,
+          'intervention_probability':.6,'horizon':6,'information_condition':'Equal Information','experiment_id':'exp1',
+          'baseline_more_informative_probability':None,'more_informative_probability':None,
+          'baseline_lower_mean_probability':.7,'lower_mean_probability':.8}
+        result=summarize_paired_rows([row],n_boot=50,seed=2)
+        self.assertEqual(result['n_contexts'],1)
+        self.assertAlmostEqual(result['outcomes']['arm_a_probability']['paired_delta']['mean'],.2)
+        self.assertIn('behavioral proxy',result['lower_observed_mean_probability_proxy_note'])
+        row['split']='Feature Discovery'
+        with self.assertRaises(ValueError):summarize_paired_rows([row],n_boot=20)
     def test_result_shards_merge_only_when_run_fingerprints_match(self):
         from result_storage import RESULT_FIELDS
         with tempfile.TemporaryDirectory() as d:
