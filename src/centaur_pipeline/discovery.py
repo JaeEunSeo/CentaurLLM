@@ -1,13 +1,12 @@
 """Exploratory/confirmatory feature associations with nuisance adjustment and BH FDR."""
 from __future__ import annotations
 import numpy as np
-from scipy.stats import ttest_1samp
+from scipy.stats import pearsonr
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import make_pipeline
 from sklearn.linear_model import LinearRegression
-from scipy.stats import rankdata
 
 def benjamini_hochberg(pvalues):
     p=np.asarray(pvalues,dtype=float); n=len(p)
@@ -28,6 +27,19 @@ def _residualize(y, metadata, columns):
     design=prep.fit_transform(x)
     fitted=LinearRegression().fit(design,np.asarray(y,dtype=float))
     return np.asarray(y,dtype=float)-fitted.predict(design)
+
+def _cluster_bootstrap_corr(x, y, groups, n_boot, rng):
+    """Participant-cluster percentile interval for a residualized correlation."""
+    x=np.asarray(x,dtype=float);y=np.asarray(y,dtype=float);groups=np.asarray(groups,dtype=str)
+    unique=np.unique(groups)
+    if len(unique)<2 or n_boot<1:return (None,None)
+    group_ix={g:np.flatnonzero(groups==g) for g in unique};values=[]
+    for _ in range(n_boot):
+        sampled=rng.choice(unique,size=len(unique),replace=True)
+        ix=np.concatenate([group_ix[g] for g in sampled])
+        if np.std(x[ix])>0 and np.std(y[ix])>0:values.append(float(np.corrcoef(x[ix],y[ix])[0,1]))
+    if not values:return (None,None)
+    return float(np.quantile(values,.025)),float(np.quantile(values,.975))
 
 def discover_feature_associations(activations, metadata, split_column="split", discovery_split="Feature Discovery",
                                   validation_split="Feature Validation", outcomes=("horizon","more_informative_arm_choice_probability","lower_mean_arm_choice_probability"),
@@ -57,9 +69,10 @@ def discover_feature_associations(activations, metadata, split_column="split", d
                 if cols:y=_residualize(y,meta.iloc[ix],cols)
                 x=acts[ix,f]
                 if cols:x=_residualize(x,meta.iloc[ix],cols)
-                den=np.std(x)*np.std(y); r=float(np.corrcoef(x,y)[0,1]) if den>0 else 0.0
-                p=float(ttest_1samp(x*y,0.0).pvalue) if len(x)>2 else 1.0
+                den=np.std(x)*np.std(y)
+                r,p=(float(pearsonr(x,y).statistic),float(pearsonr(x,y).pvalue)) if den>0 and len(x)>2 else (0.0,1.0)
                 row[f"{prefix}_n"]=len(ix);row[f"{prefix}_r"]=r;row[f"{prefix}_p"]=p
+                row[f"{prefix}_n_participants"]=int(meta.iloc[ix]["participant_group_id"].nunique()) if "participant_group_id" in meta else None
             results.append(row)
     if not results:return results
     # FDR family is separately adjusted by outcome on discovery split.
@@ -69,5 +82,18 @@ def discover_feature_associations(activations, metadata, split_column="split", d
         for j,i in enumerate(ix):results[i]["discovery_q_bh"]=float(q[j])
     # Candidate IDs must be preselected from discovery only; validation is confirmatory.
     candidates={r["feature_id"] for r in results if r.get("discovery_q_bh",1)<0.05}
-    for r in results:r["discovery_candidate"] = r["feature_id"] in candidates
+    for r in results:
+        r["discovery_candidate"] = r["feature_id"] in candidates
+        if not r["discovery_candidate"]:
+            continue
+        for split,prefix in ((discovery_split,"discovery"),(validation_split,"validation")):
+            ix=np.flatnonzero((meta[split_column].to_numpy()==split)&meta[r["outcome"]].notna().to_numpy())
+            if len(ix)<4:continue
+            cols=[c for c in nuisance if c in meta.columns]
+            y=meta.iloc[ix][r["outcome"]].astype(float).to_numpy()
+            x=acts[ix,r["feature_id"]]
+            if cols:y=_residualize(y,meta.iloc[ix],cols);x=_residualize(x,meta.iloc[ix],cols)
+            groups=meta.iloc[ix]["participant_group_id"].astype(str).to_numpy() if "participant_group_id" in meta else np.arange(len(ix)).astype(str)
+            lo,hi=_cluster_bootstrap_corr(x,y,groups,n_boot,rng)
+            r[f"{prefix}_cluster_bootstrap_ci_low"]=lo;r[f"{prefix}_cluster_bootstrap_ci_high"]=hi
     return results

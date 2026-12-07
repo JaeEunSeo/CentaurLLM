@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Paired frozen-model evaluation for an SAE feature intervention.
+
+This runner is intentionally an experiment harness: it requires a user-supplied
+SAE checkpoint and chosen feature IDs. It does not decide which features are
+exploration-related, and it never fine-tunes Minitaur.
+"""
+from __future__ import annotations
+import argparse, csv, json, math, sys, time
+from pathlib import Path
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "artifacts" / "minitaur_baseline"))
+from centaur_pipeline.sae import SparseAutoencoder
+from centaur_pipeline.steering import SAESteeringHook
+from centaur_pipeline.provenance import fingerprint
+from evaluate_minitaur_baseline import _load_model, score_choice_pair, VARIANTS
+from result_storage import RESULT_FIELDS, ResultSink
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--contexts", required=True, type=Path)
+    p.add_argument("--baseline", required=True, type=Path,
+                   help="Completed baseline CSV for the same contexts and variant")
+    p.add_argument("--checkpoint", required=True, type=Path)
+    p.add_argument("--layer", required=True, type=int)
+    p.add_argument("--features", required=True, help="Comma-separated SAE feature IDs")
+    p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
+    p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
+    p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
+    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature"], required=True)
+    p.add_argument("--strength", type=float, default=0.0)
+    p.add_argument("--clamp-value", type=float)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--local-files-only", action="store_true")
+    a = p.parse_args()
+
+    if not a.contexts.is_file() or not a.baseline.is_file() or not a.checkpoint.is_file():
+        raise FileNotFoundError("contexts, baseline, and SAE checkpoint must all exist")
+    if a.device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but unavailable; no model download attempted")
+    feats = [int(v) for v in a.features.split(",") if v.strip()]
+    if not feats or len(set(feats)) != len(feats):
+        raise ValueError("--features must contain unique integer IDs")
+
+    with a.contexts.open(encoding="utf-8", newline="") as f:
+        contexts = {r["unique_prompt_id"]: r for r in csv.DictReader(f)}
+    with a.baseline.open(encoding="utf-8", newline="") as f:
+        baselines = {(r["unique_prompt_id"], r["prompt_variant"]): r for r in csv.DictReader(f)}
+    variant_column = VARIANTS[a.prompt_variant]
+    selected = [r for r in contexts.values() if (r["unique_prompt_id"], a.prompt_variant) in baselines]
+    if a.limit:
+        selected = selected[:a.limit]
+    if not selected:
+        raise ValueError("No contexts overlap the baseline output; refusing to create empty results")
+
+    ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+    conf = ckpt["config"]
+    sae = SparseAutoencoder(conf["input_dim"], conf["dictionary_size"], conf.get("top_k"), conf.get("l1_coefficient", 0.0))
+    sae.load_state_dict(ckpt["model"]); sae.to(a.device).eval()
+    norm = ckpt.get("normalization", {})
+    center = norm.get("center"); scale = norm.get("scale")
+    hook_kwargs = {"normalization_center": center, "normalization_scale": scale}
+    if a.mode == "clamp_positive":
+        if a.clamp_value is None:
+            raise ValueError("clamp_positive requires a validation-derived --clamp-value")
+        hook_kwargs["clamp_value"] = a.clamp_value
+    model, tokenizer = _load_model(a.model_id, a.revision, a.device,
+        torch.bfloat16 if a.dtype == "bfloat16" else torch.float16, a.local_files_only, "sdpa")
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if layers is None or not 0 <= a.layer < len(layers):
+        raise ValueError(f"Layer {a.layer} is unavailable in loaded model")
+    if conf["input_dim"] != model.config.hidden_size:
+        raise ValueError("SAE hidden dimension does not match Minitaur")
+    if a.layer != ckpt.get("config", {}).get("layer", a.layer):
+        raise ValueError("Requested layer differs from SAE checkpoint metadata")
+
+    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta"]
+    sink = ResultSink(a.output, fields)
+    run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
+                "layer": a.layer, "mode": a.mode, "strength": a.strength, "features": feats,
+                "prompt_variant": a.prompt_variant, "sae_config": conf,
+                "context_ids": [r["unique_prompt_id"] for r in selected]}
+    manifest_path = a.output.with_suffix(a.output.suffix + ".run.json")
+    manifest = {**run_info, "fingerprint": fingerprint(run_info)}
+    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
+        raise ValueError("Existing steering output manifest differs; choose a new output file")
+    if not manifest_path.exists():
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    try:
+        for n, r in enumerate(selected, 1):
+            key = (r["unique_prompt_id"], a.prompt_variant)
+            if key in sink.completed:
+                continue
+            started = time.time()
+            try:
+                # Apply the intervention once to the prompt prefill's final token;
+                # cached candidate-token forwards are scored without re-intervening.
+                with SAESteeringHook(model, a.layer, sae, feats, a.mode, a.strength,
+                                     token_index=-1, apply_once=True, **hook_kwargs):
+                    score = score_choice_pair(model, tokenizer, r[variant_column],
+                        r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"],
+                        a.device, model.config.max_position_embeddings)
+                b = baselines[key]
+                base_p = float(b["arm_a_branch_probability_restricted"])
+                p_a = float(score["branch_probability_a"])
+                row = {k: "" for k in fields}
+                row.update({"unique_prompt_id": r["unique_prompt_id"], "experiment_id": r.get("experiment_id"),
+                    "participant_group_id": r.get("participant_group_id"), "split": r.get("split"),
+                    "horizon": r.get("horizon"), "information_condition": r.get("information_condition"),
+                    "human_choice": r.get("target_human_choice"), "arm_a_original_label": r.get("arm_a_original_label"),
+                    "arm_b_original_label": r.get("arm_b_original_label"),
+                    "arm_a_logit_at_branch": score["branch_logit_a"], "arm_b_logit_at_branch": score["branch_logit_b"],
+                    "arm_a_branch_probability_restricted": p_a, "arm_b_branch_probability_restricted": score["branch_probability_b"],
+                    "choice_branch_vocabulary_mass": score["branch_vocabulary_mass"],
+                    "arm_a_sequence_logprob": score["sequence_logprob_a"], "arm_b_sequence_logprob": score["sequence_logprob_b"],
+                    "arm_a_sequence_choice_probability": score["sequence_probability_a"], "arm_b_sequence_choice_probability": score["sequence_probability_b"],
+                    "prompt_variant": a.prompt_variant, "prompt_token_length": score["prompt_token_length"],
+                    "model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
+                    "inference_seconds": time.time()-started, "inference_status": "ok",
+                    "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),
+                    "sae_checkpoint_sha256": __import__("hashlib").sha256(a.checkpoint.read_bytes()).hexdigest(),
+                    "paired_baseline_probability": base_p, "probability_delta": p_a-base_p})
+                sink.write(row)
+            except Exception as exc:
+                err = a.output.with_name(a.output.stem + "_failed.jsonl")
+                with err.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"unique_prompt_id": r["unique_prompt_id"], "error": type(exc).__name__, "message": str(exc)}) + "\n")
+                raise
+            if n % 10 == 0:
+                print(f"scored {n}/{len(selected)} contexts", flush=True)
+    finally:
+        sink.close()
+    print(json.dumps({"status": "complete", "contexts": len(selected), "completed": len(sink.completed), "manifest": str(manifest_path)}, indent=2))
+
+if __name__ == "__main__":
+    main()

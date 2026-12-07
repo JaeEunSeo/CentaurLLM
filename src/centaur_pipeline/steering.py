@@ -47,19 +47,21 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     return (h+delta).reshape(orig_shape)
 
 class SAESteeringHook:
-    def __init__(self,model,layer_index,sae,feature_ids,mode="amplify",strength=0.0,token_index=-1,**kwargs):
+    def __init__(self,model,layer_index,sae,feature_ids,mode="amplify",strength=0.0,token_index=-1,apply_once=False,**kwargs):
         self.model=model;self.layer_index=layer_index;self.sae=sae;self.feature_ids=feature_ids
-        self.mode=mode;self.strength=strength;self.token_index=token_index;self.kwargs=kwargs;self.handle=None
+        self.mode=mode;self.strength=strength;self.token_index=token_index;self.apply_once=apply_once;self.applied=False;self.kwargs=kwargs;self.handle=None
     def __enter__(self):
         blocks=getattr(getattr(self.model,"model",None),"layers",None)
         if blocks is None:raise TypeError("Model must expose model.model.layers")
         if not 0<=self.layer_index<len(blocks):raise IndexError("layer_index out of range")
         def hook(_module,_inputs,output):
+            if self.apply_once and self.applied:return output
             hidden=output[0] if isinstance(output,tuple) else output
             idx=self.token_index if self.token_index>=0 else hidden.shape[1]+self.token_index
             if not 0<=idx<hidden.shape[1]:raise IndexError("token_index out of range for this forward pass")
             changed=hidden.clone();changed[:,idx,:]=intervene_latent(self.sae,hidden[:,idx,:],self.feature_ids,
                 self.mode,self.strength,**self.kwargs)
+            self.applied=True
             return (changed,*output[1:]) if isinstance(output,tuple) else changed
         self.handle=blocks[self.layer_index].register_forward_hook(hook);return self
     def __exit__(self,exc_type,exc,tb):

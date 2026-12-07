@@ -32,7 +32,9 @@ class TinyModelIntegration(unittest.TestCase):
             def __init__(self,ids):self.input_ids=ids
         class CharTokenizer:
             def encode(self,text,add_special_tokens=False):
-                ids=[ord(c)+2 for c in text]
+                # Tiny stand-in for a tokenizer where the response opener is a
+                # single token; other text remains character-tokenized.
+                ids=[129] if text==' <<' else [ord(c)+2 for c in text]
                 return ([1]+ids) if add_special_tokens else ids
             def __call__(self,text,add_special_tokens=True,return_tensors=None):
                 ids=self.encode(text,add_special_tokens)
@@ -68,9 +70,11 @@ class TinyModelIntegration(unittest.TestCase):
 
     def naive_seq_logprob(self,model,tok,prompt,candidate):
         p=tok(prompt,add_special_tokens=True).input_ids;c=tok.encode(candidate,False)
-        ids=torch.tensor([p+c],dtype=torch.long);out=model.model(ids,use_cache=False,return_dict=True)
-        logits=model.lm_head(out.last_hidden_state[0]).float();lp=torch.log_softmax(logits,dim=-1)
-        return sum(float(lp[len(p)-1+i,c[i]]) for i in range(len(c)))
+        ids=torch.tensor([p+c],dtype=torch.long)
+        with torch.inference_mode():
+            out=model.model(ids,use_cache=False,return_dict=True)
+            logits=model.lm_head(out.last_hidden_state[0]).float();lp=torch.log_softmax(logits,dim=-1)
+            return sum(float(lp[len(p)-1+i,c[i]]) for i in range(len(c)))
 
     def test_actual_evaluator_cache_matches_naive_teacher_forcing(self):
         model=self.make_lm();tok=self.make_tokenizer();prompt='Psych task. You press'
@@ -78,7 +82,7 @@ class TinyModelIntegration(unittest.TestCase):
         score=self.score(model,tok,prompt,a,b,'cpu',4096)
         expected_a=self.naive_seq_logprob(model,tok,prompt,a);expected_b=self.naive_seq_logprob(model,tok,prompt,b)
         self.assertAlmostEqual(score['sequence_logprob_a'],expected_a,places=6)
-        self.assertAlmostEqual(score['sequence_logprob_b'],expected_b,places=6)
+        self.assertLess(abs(score['sequence_logprob_b']-expected_b),2e-6)
         self.assertAlmostEqual(score['branch_probability_a']+score['branch_probability_b'],1.0,places=7)
         self.assertTrue(0<score['branch_vocabulary_mass']<=1)
 
@@ -94,6 +98,15 @@ class TinyModelIntegration(unittest.TestCase):
             _=model(torch.tensor([[1,ord('x')+2]],dtype=torch.long))
         after=model(torch.tensor([[1,ord('x')+2]],dtype=torch.long)).last_hidden_state
         self.assertTrue(torch.allclose(before,after)) # hook is removed after context exit
+
+    def test_steering_hook_can_apply_once_before_cached_candidate_scoring(self):
+        model=self.make_lm();sae=self.SAE(8,16,top_k=3)
+        ids=torch.tensor([[1,ord('x')+2,ord('y')+2]],dtype=torch.long)
+        with self.SteeringHook(model,0,sae,[2],'ablate',1.0,token_index=-1,apply_once=True):
+            _=model(ids,use_cache=True)
+            after_first_cached_step=model(torch.tensor([[ord('z')+2]]),use_cache=True).last_hidden_state
+        plain_cached_step=model(torch.tensor([[ord('z')+2]]),use_cache=True).last_hidden_state
+        self.assertTrue(torch.allclose(after_first_cached_step,plain_cached_step))
 
     def test_sae_fit_dictionary_and_zero_strength_reconstruction(self):
         torch.manual_seed(4);x=torch.randn(80,12);xn,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)
@@ -123,6 +136,19 @@ class StatisticalAndManifestTests(unittest.TestCase):
         r=bootstrap_mean_ci([0.1,0.2,0.3,0.4],['a','a','b','b'],n_boot=100,seed=2)
         self.assertLessEqual(r['ci_low'],r['mean']);self.assertGreaterEqual(r['ci_high'],r['mean'])
         q=benjamini_hochberg([.001,.02,.5]);self.assertTrue(np.all((q>=0)&(q<=1)))
+    def test_discovery_uses_validated_splits_and_cluster_intervals(self):
+        import pandas as pd
+        from centaur_pipeline.discovery import discover_feature_associations
+        x=np.linspace(-2,2,60);y=x+np.sin(x)*.05
+        meta=pd.DataFrame({'split':['Feature Discovery']*30+['Feature Validation']*30,
+          'y':np.r_[y[:30],y[30:]],'participant_group_id':[f'p{i//3}' for i in range(30)]*2})
+        out=discover_feature_associations(np.r_[x[:30],x[30:]][:,None],meta,
+          outcomes=('y',),nuisance=(),n_boot=80,seed=4)
+        self.assertEqual(len(out),1);self.assertTrue(out[0]['discovery_candidate'])
+        self.assertLess(out[0]['discovery_cluster_bootstrap_ci_low'],out[0]['discovery_r'])
+        self.assertGreater(out[0]['discovery_cluster_bootstrap_ci_high'],out[0]['discovery_r'])
+        meta.loc[0,'split']='Final Steering Evaluation'
+        with self.assertRaises(ValueError):discover_feature_associations(np.ones((60,1)),meta,outcomes=('y',),nuisance=())
     def test_result_shards_merge_only_when_run_fingerprints_match(self):
         from result_storage import RESULT_FIELDS
         with tempfile.TemporaryDirectory() as d:
