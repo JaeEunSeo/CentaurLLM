@@ -162,6 +162,16 @@ class StatisticalAndManifestTests(unittest.TestCase):
         self.assertIn('behavioral proxy',result['lower_observed_mean_probability_proxy_note'])
         row['split']='Feature Discovery'
         with self.assertRaises(ValueError):summarize_paired_rows([row],n_boot=20)
+    def test_internal_sae_partition_keeps_participant_groups_and_is_reproducible(self):
+        import pandas as pd
+        from centaur_pipeline.data_split import grouped_train_validation_indices
+        meta=pd.DataFrame({'participant_group_id':[f'g{i}' for i in range(12) for _ in range(3)],
+          'split':['SAE Training']*36})
+        tr,va=grouped_train_validation_indices(meta,.25,42)
+        tr2,va2=grouped_train_validation_indices(meta,.25,42)
+        self.assertEqual(va.tolist(),va2.tolist());self.assertEqual(tr.tolist(),tr2.tolist())
+        self.assertFalse(set(meta.iloc[tr].participant_group_id)&set(meta.iloc[va].participant_group_id))
+        with self.assertRaises(ValueError):grouped_train_validation_indices(meta.assign(split='Feature Validation'),.25,42)
     def test_result_shards_merge_only_when_run_fingerprints_match(self):
         from result_storage import RESULT_FIELDS
         with tempfile.TemporaryDirectory() as d:
