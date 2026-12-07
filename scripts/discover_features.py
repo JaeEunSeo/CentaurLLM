@@ -2,10 +2,12 @@
 import argparse,csv,json,sys
 from pathlib import Path
 import numpy as np
+import torch
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'src'))
 from centaur_pipeline.discovery import discover_feature_associations
 p=argparse.ArgumentParser();p.add_argument('--activations',required=True);p.add_argument('--metadata',required=True);p.add_argument('--output',required=True);p.add_argument('--discovery-split',default='Feature Discovery');p.add_argument('--validation-split',default='Feature Validation');a=p.parse_args()
-acts=np.load(a.activations,mmap_mode='r')
+act_path=Path(a.activations)
+acts=torch.load(act_path,map_location='cpu',weights_only=True).numpy() if act_path.suffix=='.pt' else np.load(act_path,mmap_mode='r')
 with open(a.metadata,encoding='utf-8',newline='') as f:meta=list(csv.DictReader(f))
 import pandas as pd
 for row in meta:

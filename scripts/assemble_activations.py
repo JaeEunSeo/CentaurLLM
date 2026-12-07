@@ -4,6 +4,8 @@ import argparse,csv,json
 from pathlib import Path
 import torch
 p=argparse.ArgumentParser();p.add_argument('--input-dir',required=True,type=Path);p.add_argument('--layer',required=True,type=int);p.add_argument('--split',required=True);p.add_argument('--output',required=True,type=Path);a=p.parse_args()
+requested_splits={x.strip() for x in a.split.split(',') if x.strip()}
+if not requested_splits:raise SystemExit('--split must name at least one split')
 ledger_files=sorted(a.input_dir.glob('activation_run_shard_*.jsonl'))
 if not ledger_files:raise SystemExit('No activation chunk ledgers found; run extract_activations.py first')
 xs=[];meta=[];seen=set()
@@ -16,7 +18,7 @@ for ledger in ledger_files:
         tensor=torch.load(tensor_path,map_location='cpu',weights_only=True)
         if len(tensor)!=len(ms) or ids!=[m['unique_prompt_id'] for m in ms]:raise ValueError(f"Activation metadata alignment error: {tensor_path}")
         for i,m in enumerate(ms):
-            if m.get('split')!=a.split:continue
+            if m.get('split') not in requested_splits:continue
             uid=m['unique_prompt_id']
             if uid in seen:raise ValueError(f"Duplicate activation ID across shards: {uid}")
             seen.add(uid);xs.append(tensor[i].float());meta.append(m)
@@ -28,4 +30,4 @@ mp=a.output.with_name(a.output.stem+'_metadata.csv')
 fields=sorted({k for r in meta for k in r})
 with mp.open('w',encoding='utf-8',newline='') as f:
     w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(meta)
-print(json.dumps({'rows':len(xs),'input_dim':int(xs[0].numel()),'split':a.split,'layer':a.layer,'tensor':str(a.output),'metadata':str(mp)},indent=2))
+print(json.dumps({'rows':len(xs),'input_dim':int(xs[0].numel()),'splits':sorted(requested_splits),'layer':a.layer,'tensor':str(a.output),'metadata':str(mp)},indent=2))

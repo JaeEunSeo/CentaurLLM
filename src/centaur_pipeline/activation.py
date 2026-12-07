@@ -82,7 +82,11 @@ def extract_dataset(model, tokenizer, rows, layer_indices, prompt_column, varian
         for row in batch:
             acts, info = extract_one(model, tokenizer, row[prompt_column], layer_indices, token_position)
             for i,x in acts.items():tensors[i].append(x)
-            metadata.append({k:row.get(k) for k in ("unique_prompt_id","participant_group_id","split","experiment_id","horizon","information_condition","target_human_choice")})
+            metadata_fields=("unique_prompt_id","participant_group_id","split","experiment_id","transcript_id","game_id","trial_id",
+              "horizon","information_condition","target_human_choice","arm_a_original_label","arm_b_original_label",
+              "reward_mean_difference","information_difference","side_difference","more_informative_arm","lower_observed_mean_arm",
+              "is_psych101","is_psych101_test","is_exact_test_provenance_transcript")
+            metadata.append({k:row.get(k) for k in metadata_fields if k in row})
         for i,xs in tensors.items():
             target=out/f"layer_{i}_shard_{shard_id}_chunk_{chunk_index:05d}.pt";tmp=target.with_suffix(target.suffix+".tmp")
             torch.save(torch.stack(xs),tmp);os.replace(tmp,target)

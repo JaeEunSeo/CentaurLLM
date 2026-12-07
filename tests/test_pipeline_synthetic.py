@@ -1,5 +1,5 @@
 """CPU-only synthetic integration tests. Never load Minitaur or use human prompts."""
-import csv, importlib.util, json, math, sys, tempfile, unittest
+import csv, importlib.util, json, math, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 import numpy as np
 
@@ -172,6 +172,30 @@ class StatisticalAndManifestTests(unittest.TestCase):
         self.assertEqual(va.tolist(),va2.tolist());self.assertEqual(tr.tolist(),tr2.tolist())
         self.assertFalse(set(meta.iloc[tr].participant_group_id)&set(meta.iloc[va].participant_group_id))
         with self.assertRaises(ValueError):grouped_train_validation_indices(meta.assign(split='Feature Validation'),.25,42)
+    def test_feature_metadata_join_is_keyed_and_excludes_final_split(self):
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td)
+            def write(name,rows):
+                cols=list(rows[0]);
+                with (d/name).open('w',newline='',encoding='utf-8') as f:
+                    w=csv.DictWriter(f,fieldnames=cols);w.writeheader();w.writerows(rows)
+            write('activation.csv',[{'unique_prompt_id':'d1','participant_group_id':'g1','split':'Feature Discovery','experiment_id':'e1','horizon':'1','information_condition':'Unequal Information'},
+              {'unique_prompt_id':'v1','participant_group_id':'g2','split':'Feature Validation','experiment_id':'e2','horizon':'6','information_condition':'Equal Information'},
+              {'unique_prompt_id':'f1','participant_group_id':'g3','split':'Final Steering Evaluation','experiment_id':'e3','horizon':'6','information_condition':'Equal Information'}])
+            write('contexts.csv',[{'unique_prompt_id':u,'participant_group_id':g,'split':s,'target_human_choice':'A','arm_a_original_label':'A','arm_b_original_label':'B',
+              'reward_mean_difference':'1','information_difference':'-2','more_informative_arm':'A','lower_observed_mean_arm':'B','is_psych101_test':'False','is_psych101':'False','is_exact_test_provenance_transcript':'False'}
+              for u,g,s in [('d1','g1','Feature Discovery'),('v1','g2','Feature Validation'),('f1','g3','Final Steering Evaluation')]])
+            write('baseline.csv',[{'unique_prompt_id':u,'prompt_variant':'full_prefix','inference_status':'ok','split':s,'prompt_token_length':'10',
+              'more_informative_arm_branch_probability':'.7','lower_observed_mean_arm_branch_probability':'.4','arm_a_branch_probability_restricted':'.6','arm_a_sequence_choice_probability':'.55'}
+              for u,s in [('d1','Feature Discovery'),('v1','Feature Validation'),('f1','Final Steering Evaluation')]])
+            output=d/'metadata_out.csv';script=ROOT/'scripts/build_feature_metadata.py'
+            result=subprocess.run([sys.executable,str(script),'--activation-metadata',str(d/'activation.csv'),'--contexts',str(d/'contexts.csv'),
+              '--baseline',str(d/'baseline.csv'),'--output',str(output)],capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            with output.open(encoding='utf-8',newline='') as f:rows=list(csv.DictReader(f))
+            self.assertEqual({r['unique_prompt_id'] for r in rows},{'d1','v1'})
+            self.assertEqual(rows[0]['more_informative_arm_choice_probability'],'.7')
+            self.assertNotIn('full_prefix_prompt',rows[0])
     def test_result_shards_merge_only_when_run_fingerprints_match(self):
         from result_storage import RESULT_FIELDS
         with tempfile.TemporaryDirectory() as d:
