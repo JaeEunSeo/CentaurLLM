@@ -38,6 +38,34 @@ def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit
     return selected[:limit] if limit else selected
 
 
+def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
+    """Per-feature scale for --mode add, from the checkpoint's held-out feature_stats.
+
+    Returns (reference latent values, residual L2 norm moved per unit strength for each
+    feature). Refuses features that never fired on the SAE's internal validation rows.
+    """
+    stats = checkpoint.get("feature_stats")
+    if not stats or statistic not in stats:
+        raise ValueError(f"SAE checkpoint has no feature_stats[{statistic!r}]; retrain with the current scripts/train_sae.py")
+    ids = torch.as_tensor(feature_ids, dtype=torch.long)
+    ref = torch.as_tensor(stats[statistic], dtype=torch.float32)[ids]
+    bad = [f for f, v in zip(feature_ids, ref.tolist()) if not math.isfinite(v) or v <= 0]
+    if bad:
+        raise ValueError(f"Features {bad} have no positive feature_stats[{statistic!r}] (never fired on SAE validation rows)")
+    scale = checkpoint.get("normalization", {}).get("scale")
+    scale = torch.ones(sae.input_dim) if scale is None else torch.as_tensor(scale, dtype=torch.float32).cpu()
+    columns = sae.decoder.weight.detach().float().cpu()[:, ids]            # [input_dim, n_features]
+    residual_per_unit = ref * (scale[:, None] * columns).norm(dim=0)
+    return ref, residual_per_unit
+
+
+def check_intervention_step(token_position, branch_index):
+    """With opening_delimiter the hook edits call 1, which must be the step whose logits give the choice."""
+    if token_position == "opening_delimiter" and branch_index != 1:
+        raise ValueError(f"Candidates share {branch_index} prefix tokens; the intervened ' <<' step is not "
+                         "the branch step. Use candidates that differ right after the opening delimiter.")
+
+
 def paired_branch_kl(baseline_probability_a, steered_probability_a, eps=1e-12):
     """KL(baseline || steered) between the two-way restricted branch distributions (nats)."""
     p = min(max(float(baseline_probability_a), eps), 1 - eps)
@@ -57,9 +85,12 @@ def main():
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
     p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature",
-                                       "reconstruction_only"], required=True,
+                                       "reconstruction_only", "add"], required=True,
                    help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
-    p.add_argument("--strength", type=float, default=0.0)
+    p.add_argument("--strength", type=float, default=0.0,
+                   help="amplify/suppress: multiplicative factor; add: multiple of --strength-reference")
+    p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default="max",
+                   help="add mode: per-feature activation scale from the checkpoint's feature_stats")
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
     p.add_argument("--split", choices=STEERING_SPLITS, default=FINAL_SPLIT,
@@ -109,6 +140,14 @@ def main():
         if a.clamp_value is None:
             raise ValueError("clamp_positive requires a validation-derived --clamp-value")
         hook_kwargs["clamp_value"] = a.clamp_value
+    strength_units = {}
+    if a.mode == "add":
+        ref, residual_per_unit = additive_reference(sae, ckpt, feats, a.strength_reference)
+        hook_kwargs["add_reference"] = ref
+        # Report the same strength in latent and residual units (one entry per feature).
+        strength_units = {"strength_reference": a.strength_reference,
+                          "latent_delta": [a.strength * v for v in ref.tolist()],
+                          "residual_delta_l2": [abs(a.strength) * v for v in residual_per_unit.tolist()]}
     model, tokenizer = _load_model(a.model_id, a.revision, a.device,
         torch.bfloat16 if a.dtype == "bfloat16" else torch.float16, a.local_files_only, "sdpa")
     layers = getattr(getattr(model, "model", None), "layers", None)
@@ -130,7 +169,7 @@ def main():
     fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl"]
     sink = ResultSink(a.output, fields)
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
-                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "features": feats,
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "context_ids": [r["unique_prompt_id"] for r in selected]}
     manifest_path = a.output.with_suffix(a.output.suffix + ".run.json")
@@ -162,6 +201,7 @@ def main():
                     score = score_choice_pair(model, tokenizer, r[variant_column],
                         r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"],
                         a.device, model.config.max_position_embeddings)
+                check_intervention_step(a.token_position, score["branch_index"])
                 b = baselines[key]
                 base_p = float(b["arm_a_branch_probability_restricted"])
                 p_a = float(score["branch_probability_a"])
