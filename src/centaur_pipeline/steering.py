@@ -10,8 +10,14 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     normalized SAE coordinates back into residual units with the saved scale.
     `strength` for amplify/suppress is a multiplicative factor; clamp uses an
     explicit validation-derived percentile value supplied as `clamp_value`.
+
+    The SAE runs in its own parameter dtype (float32): a bf16/fp16 hidden state is
+    upcast here and the edited state is cast back to the caller's dtype.
     """
-    orig_shape=x.shape;h=x.reshape(-1,x.shape[-1])
+    if mode in {"none","zero_strength"}:
+        if strength!=0:raise ValueError("none/zero_strength control requires strength=0")
+        return x
+    orig_shape,orig_dtype=x.shape,x.dtype;h=x.reshape(-1,x.shape[-1]).to(next(sae.parameters()).dtype)
     center=torch.zeros(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_center is None else normalization_center.to(h)
     scale=torch.ones(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_scale is None else normalization_scale.to(h)
     xn=(h-center)/scale;z=sae.encode(xn);znew=z.clone(); ids=torch.as_tensor(feature_ids,dtype=torch.long,device=z.device)
@@ -26,10 +32,7 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     elif mode=="replace":
         if replacement is None:raise ValueError("replace requires replacement latent values")
         znew[:,ids]=torch.as_tensor(replacement,device=z.device,dtype=z.dtype)
-    elif mode=="reconstruction_only":return (center+scale*sae.decode(z)).reshape(orig_shape)
-    elif mode in {"none","zero_strength"}:
-        if strength!=0:raise ValueError("none/zero_strength control requires strength=0")
-        return x
+    elif mode=="reconstruction_only":return (center+scale*sae.decode(z)).reshape(orig_shape).to(orig_dtype)
     elif mode=="random_feature":
         gen=torch.Generator(device=z.device).manual_seed(int(seed))
         candidates=torch.tensor([i for i in range(z.shape[-1]) if i not in set(ids.tolist())],device=z.device,dtype=torch.long)
@@ -44,7 +47,7 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
         znew[:,random_id]=z[:,random_id]*(1.0-float(strength))
     else:raise ValueError(f"Unknown intervention mode: {mode}")
     delta=scale*(sae.decode(znew)-sae.decode(z))
-    return (h+delta).reshape(orig_shape)
+    return (h+delta).reshape(orig_shape).to(orig_dtype)
 
 class SAESteeringHook:
     """Intervene at `token_index` of the layer output.
