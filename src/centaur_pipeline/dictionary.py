@@ -18,7 +18,7 @@ def export_dictionary(checkpoint_path, output_dir, top_contexts=None, feature_me
     dead=(feature_metadata or {}).get("dead_features",[])
     metadata={"schema_version":1,"feature_count":len(ids),"input_dim":int(decoder.shape[1]),"layer":(feature_metadata or {}).get("layer"),
       "sae_checkpoint":str(ckpt_path),"sae_checkpoint_sha256":__import__('hashlib').sha256(ckpt_path.read_bytes()).hexdigest(),
-      "decoder_tensor_file":tensor_path.name,"decoder_convention":"rows of decoder_directions.pt are SAE latent feature decoder vectors in normalized activation coordinates",
+      "decoder_tensor_file":tensor_path.name,"decoder_convention":"rows of decoder_directions.pt are unit-norm SAE feature decoder vectors; normalization uses one shared scalar scale, so each row is also the feature direction in raw residual space",
       "encoder_bias_available":True,"top_activating_contexts":top_contexts or {},"features":[]}
     for i in ids:
         norm=float(decoder[i].norm())

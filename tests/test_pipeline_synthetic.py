@@ -27,14 +27,17 @@ class TinyModelIntegration(unittest.TestCase):
         cls.SAE=SparseAutoencoder;cls.normalize_fit=staticmethod(normalize_fit)
         cls.SteeringHook=SAESteeringHook;cls.intervene=staticmethod(intervene_latent)
 
-    def make_tokenizer(self):
+    def make_tokenizer(self,delimiter_anywhere=False):
         class Enc:
             def __init__(self,ids):self.input_ids=ids
         class CharTokenizer:
             def encode(self,text,add_special_tokens=False):
                 # Tiny stand-in for a tokenizer where the response opener is a
                 # single token; other text remains character-tokenized.
-                ids=[129] if text==' <<' else [ord(c)+2 for c in text]
+                if delimiter_anywhere:  # Llama-like: " <<" is one token wherever it occurs
+                    ids=[];parts=text.split(' <<')
+                    for j,part in enumerate(parts):ids+=([129] if j else [])+[ord(c)+2 for c in part]
+                else:ids=[129] if text==' <<' else [ord(c)+2 for c in text]
                 return ([1]+ids) if add_special_tokens else ids
             def __call__(self,text,add_special_tokens=True,return_tensors=None):
                 ids=self.encode(text,add_special_tokens)
@@ -102,11 +105,45 @@ class TinyModelIntegration(unittest.TestCase):
     def test_steering_hook_can_apply_once_before_cached_candidate_scoring(self):
         model=self.make_lm();sae=self.SAE(8,16,top_k=3)
         ids=torch.tensor([[1,ord('x')+2,ord('y')+2]],dtype=torch.long)
-        with self.SteeringHook(model,0,sae,[2],'ablate',1.0,token_index=-1,apply_once=True):
+        with self.SteeringHook(model,0,sae,[2],'ablate',1.0,token_index=-1,apply_on_call=0):
             _=model(ids,use_cache=True)
             after_first_cached_step=model(torch.tensor([[ord('z')+2]]),use_cache=True).last_hidden_state
         plain_cached_step=model(torch.tensor([[ord('z')+2]]),use_cache=True).last_hidden_state
         self.assertTrue(torch.allclose(after_first_cached_step,plain_cached_step))
+
+    def test_delimiter_steering_changes_only_the_delimiter_step(self):
+        # score_choice_pair: call 0 = prompt prefill, call 1 = shared " <<" step (gives branch logits).
+        model=self.make_lm();tok=self.make_tokenizer(delimiter_anywhere=True);prompt='context You press'
+        sae=self.SAE(8,16,top_k=8)
+        calls=[]
+        handle=model.model.layers[0].register_forward_hook(lambda _m,_i,o:calls.append(o[0].clone()))
+        try:
+            base=self.score(model,tok,prompt,' <<A>>',' <<B>>','cpu',4096);base_calls=calls[:];calls.clear()
+            with self.SteeringHook(model,0,sae,list(range(16)),'ablate',1.0,token_index=-1,apply_on_call=1):
+                steered=self.score(model,tok,prompt,' <<A>>',' <<B>>','cpu',4096)
+        finally:handle.remove()
+        self.assertEqual(base['branch_index'],1)                    # " <<" is the shared prefix
+        self.assertTrue(torch.equal(calls[0],base_calls[0]))      # prompt prefill untouched
+        self.assertEqual(calls[1].shape[1],1)                      # delimiter step is a single token
+        self.assertNotAlmostEqual(steered['branch_logit_a'],base['branch_logit_a'],places=4)
+        with self.SteeringHook(model,0,sae,[0],'zero_strength',0.0,token_index=-1,apply_on_call=1):
+            zero=self.score(model,tok,prompt,' <<A>>',' <<B>>','cpu',4096)
+        self.assertAlmostEqual(zero['branch_probability_a'],base['branch_probability_a'],places=7)
+
+    def test_scalar_normalization_and_unit_norm_decoder_training(self):
+        from centaur_pipeline.sae import train_sae
+        torch.manual_seed(7);x=torch.randn(300,12)*torch.linspace(.1,10,12)+3
+        xn,center,scale=self.normalize_fit(x)
+        self.assertTrue(torch.all(scale==scale[0]))                       # one shared scale
+        self.assertAlmostEqual(float(xn.pow(2).mean()),1.0,places=4)      # mean per-dim variance 1
+        self.assertGreater(float(xn[:,-1].std()/xn[:,0].std()),50)        # relative dimension scales kept
+        with tempfile.TemporaryDirectory() as d:
+            torch.save(x[:240],Path(d)/'train.pt');torch.save(x[240:],Path(d)/'val.pt')
+            report=train_sae(Path(d)/'train.pt',Path(d)/'val.pt',Path(d)/'sae',dictionary_size=24,top_k=4,epochs=3,batch_size=64)
+            ckpt=torch.load(Path(d)/'sae'/'sae_checkpoint.pt',weights_only=False)
+        norms=ckpt['model']['decoder.weight'].norm(dim=0)
+        self.assertTrue(torch.allclose(norms,torch.ones_like(norms),atol=1e-5))
+        self.assertIn('convention',ckpt['normalization']);self.assertTrue(np.isfinite(report['validation_metrics']['explained_variance']))
 
     def test_sae_fit_dictionary_and_zero_strength_reconstruction(self):
         torch.manual_seed(4);x=torch.randn(80,12);xn,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)

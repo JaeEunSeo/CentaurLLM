@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 CONTEXTS="${CONTEXTS:-$PRIVATE/contexts.csv}"
 GPUS=(${GPUS:-0 1})
 LAYERS="${LAYERS:-8,10,12,14,16,18,20}"
-POSITION="${POSITION:-prompt_last}"          # must match the steering runner
+POSITION="${POSITION:-opening_delimiter}"    # must match evaluate_steering.py --token-position
 OUT="$PRIVATE/role_b"; ACT="$OUT/activations"; SEL="$OUT/layer_selection"; mkdir -p "$ACT" "$SEL" "$OUT/logs"
 SPLITS=("SAE Training" "Feature Discovery" "Feature Validation")   # never Final Steering Evaluation
 
