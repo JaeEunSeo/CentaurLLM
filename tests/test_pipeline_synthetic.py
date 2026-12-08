@@ -145,6 +145,34 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertTrue(torch.allclose(norms,torch.ones_like(norms),atol=1e-5))
         self.assertIn('convention',ckpt['normalization']);self.assertTrue(np.isfinite(report['validation_metrics']['explained_variance']))
 
+    def test_checkpoint_records_activation_source_hashes_and_feature_stats(self):
+        from centaur_pipeline.sae import train_sae
+        from centaur_pipeline.provenance import file_sha256
+        torch.manual_seed(8);x=torch.randn(300,12)
+        with tempfile.TemporaryDirectory() as d:
+            torch.save(x[:240],Path(d)/'train.pt');torch.save(x[240:],Path(d)/'val.pt')
+            train_sae(Path(d)/'train.pt',Path(d)/'val.pt',Path(d)/'sae',dictionary_size=24,top_k=4,epochs=2,batch_size=64,
+                      layer=14,token_position='opening_delimiter',prompt_variant='full_prefix')
+            ckpt=torch.load(Path(d)/'sae'/'sae_checkpoint.pt',weights_only=False);train_hash=file_sha256(Path(d)/'train.pt')
+        c=ckpt['config']
+        self.assertEqual((c['layer'],c['token_position'],c['prompt_variant']),(14,'opening_delimiter','full_prefix'))
+        self.assertEqual(c['train_activation_sha256'],train_hash)
+        st=ckpt['feature_stats'];self.assertEqual(st['max'].shape,(24,));self.assertEqual(st['rows'],60)
+        fired=st['frequency']>0
+        self.assertTrue(torch.all(st['p50'][fired]<=st['p99'][fired]+1e-6))
+        self.assertTrue(torch.all(st['p99'][fired]<=st['max'][fired]+1e-6))
+        self.assertTrue(torch.isnan(st['p50'][~fired]).all())
+
+    def test_auxk_trains_dead_latents_only_on_residual_error(self):
+        torch.manual_seed(9);sae=self.SAE(12,24,top_k=2,aux_k=4);x=torch.randn(32,12)
+        self.assertTrue(torch.allclose(sae.encoder.weight,sae.decoder.weight.t()))      # tied init
+        self.assertEqual(float(sae(x)['aux_loss']),0.0)                                    # no dead mask, no aux
+        dead=torch.zeros(24,dtype=torch.bool);dead[:12]=True
+        res=sae(x,dead_mask=dead);self.assertGreater(float(res['aux_loss']),0.0)
+        self.assertAlmostEqual(float(res['loss']),float(res['reconstruction_loss']+res['aux_loss']/32),places=5)
+        sae.zero_grad();(res['aux_loss']).backward()
+        self.assertEqual(float(sae.encoder.weight.grad[12:].abs().sum()),0.0)              # alive rows get no aux grad
+
     def test_sae_fit_dictionary_and_zero_strength_reconstruction(self):
         torch.manual_seed(4);x=torch.randn(80,12);xn,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)
         opt=torch.optim.Adam(sae.parameters(),lr=1e-2)

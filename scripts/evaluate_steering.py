@@ -93,8 +93,13 @@ def main():
         raise ValueError(f"Opening delimiter must be one token, got {delimiter_ids}")
     if conf["input_dim"] != model.config.hidden_size:
         raise ValueError("SAE hidden dimension does not match Minitaur")
-    if a.layer != ckpt.get("config", {}).get("layer", a.layer):
-        raise ValueError("Requested layer differs from SAE checkpoint metadata")
+    for key, want in (("layer", a.layer), ("token_position", a.token_position), ("prompt_variant", a.prompt_variant)):
+        have = conf.get(key)
+        if have is None:
+            raise ValueError(f"SAE checkpoint has no '{key}' metadata; retrain it with scripts/train_sae.py "
+                             "--layer/--token-position/--prompt-variant")
+        if have != want:
+            raise ValueError(f"--{key.replace('_', '-')} {want!r} differs from the SAE checkpoint's {key} {have!r}")
 
     fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta"]
     sink = ResultSink(a.output, fields)

@@ -55,10 +55,11 @@ N=$(python -c "import json;print(json.load(open('$OUT/sae_split/internal_split_r
 BATCH=512; LR=3e-4
 EPOCHS=$(python -c "import math;print(max(20,min(300,math.ceil(10000*$BATCH/$N))))")
 DICT_SIZES="${DICT_SIZES:-$(python -c "print(' '.join(str(d) for d in (1024,2048,4096) if d<=$N/8) or 512)")}"
-TOP_KS="${TOP_KS:-16 32}"
+TOP_KS="${TOP_KS:-16 32 64}"
 train() {  # dict k seed outdir
   [ -f "$4/training_report.json" ] || python scripts/train_sae.py \
     --train "$OUT/sae_split/train_activations.pt" --validation "$OUT/sae_split/internal_validation_activations.pt" \
+    --layer "$LAYER" --token-position "$POSITION" --prompt-variant "$VARIANT" \
     --output-dir "$4" --dictionary-size "$1" --top-k "$2" --epochs "$EPOCHS" --batch-size "$BATCH" --lr "$LR" \
     --seed "$3" --device "${DEVICE:-cuda}" > "$OUT/logs/sae_d$1_k$2_s$3.log" 2>&1
 }
@@ -104,8 +105,9 @@ done
 cat > "$H/config.json" <<EOF
 {"layer": $LAYER, "token_position": "$POSITION", "prompt_variant": "$VARIANT", "dictionary_size": $BEST_D,
  "top_k": $BEST_K, "epochs": $EPOCHS, "batch_size": $BATCH, "lr": $LR, "seed": 42, "train_rows": $N,
- "normalization": "per-dimension center/scale stored in sae_checkpoint.pt['normalization']",
+ "normalization": "per-dimension center + one shared scalar scale, stored in sae_checkpoint.pt['normalization']",
+ "feature_stats": "per-feature frequency/max/p50/p90/p99 (internal validation, normalized latent units) in sae_checkpoint.pt['feature_stats']",
  "git_commit": "$(git rev-parse HEAD)"}
 EOF
-(cd "$H" && sha256sum *.pt *.json > SHA256SUMS)
+(cd "$H" && sha256sum *.pt *.json *.csv > SHA256SUMS)
 echo "done: $H"
