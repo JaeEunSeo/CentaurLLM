@@ -118,6 +118,18 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertTrue(torch.allclose(stepped,x[:3],atol=1e-6))
         self.assertTrue(torch.isfinite(recon).all())
 
+    def test_intervention_accepts_bf16_activations_with_float32_sae(self):
+        # Minitaur runs in bf16 while SAE checkpoints are float32.
+        torch.manual_seed(5);x=torch.randn(4,12);_,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)
+        xb=x.to(torch.bfloat16)
+        zero=self.intervene(sae,xb,[1],'amplify',0.0,normalization_center=center,normalization_scale=scale)
+        self.assertEqual(zero.dtype,torch.bfloat16);self.assertTrue(torch.equal(zero,xb))
+        ablated=self.intervene(sae,xb,list(range(24)),'ablate',1.0,normalization_center=center,normalization_scale=scale)
+        self.assertEqual(ablated.dtype,torch.bfloat16);self.assertEqual(ablated.shape,xb.shape)
+        self.assertTrue(torch.isfinite(ablated.float()).all());self.assertFalse(torch.equal(ablated,xb))
+        recon=self.intervene(sae,xb,[1],'reconstruction_only',normalization_center=center,normalization_scale=scale)
+        self.assertEqual(recon.dtype,torch.bfloat16)
+
 class StatisticalAndManifestTests(unittest.TestCase):
     def test_cognitive_parameter_recovery_and_expected_likelihood(self):
         result=recover_parameters(n=2500,seed=23)
