@@ -66,8 +66,8 @@ MUTANTS = [
      "return x+delta.reshape(orig_shape)",
      "steered hidden state silently promoted to float32"),
     ("steer-reconstruction-not-cast-back", "src/centaur_pipeline/steering.py",
-     ".reshape(orig_shape).to(device=x.device,dtype=orig_dtype)\n    elif mode==\"random_feature\"",
-     ".reshape(orig_shape)\n    elif mode==\"random_feature\"",
+     "sae.decode(z)).reshape(orig_shape).to(device=x.device,dtype=orig_dtype)",
+     "sae.decode(z)).reshape(orig_shape)",
      "reconstruction_only returns float32"),
 ]
 
