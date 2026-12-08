@@ -209,4 +209,54 @@ class StatisticalAndManifestTests(unittest.TestCase):
             out=d/'merged.csv';res=merge_result_shards(paths,out,mans);self.assertEqual(res['row_count'],2)
             with paths[1].open('a') as f:pass
 
+class WilsonFitValidationTests(unittest.TestCase):
+    def test_equal_information_group_reports_alpha_as_not_identifiable(self):
+        rng=np.random.default_rng(3);x=rng.choice([-8,-4,4,8],60).astype(float);y=(x>0).astype(float)
+        fit=fit_wilson_model(x,np.zeros(60),np.zeros(60),y)
+        self.assertIsNone(fit['alpha_information_bonus']);self.assertFalse(fit['alpha_identifiable'])
+        self.assertIsNone(fit['side_bias']);self.assertFalse(fit['side_bias_identifiable'])
+        self.assertGreater(fit['sigma_decision_noise_scale'],0)
+    def test_non_finite_or_all_zero_covariates_are_rejected(self):
+        y=np.array([1.,0.,1.,0.])
+        with self.assertRaises(ValueError):fit_wilson_model([1.,np.nan,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y)
+        with self.assertRaises(ValueError):fit_wilson_model([0.]*4,[0.]*4,[0.]*4,y)
+        with self.assertRaises(ValueError):fit_wilson_model([1.,-1.,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y,expected_probabilities=[.5,np.nan,.5,.5])
+
+    def run_fit_script(self,rows,*extra):
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);src=d/'rows.csv';out=d/'fit.json'
+            with src.open('w',newline='',encoding='utf-8') as f:
+                w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+            res=subprocess.run([sys.executable,str(ROOT/'scripts/fit_wilson_model.py'),'--input',str(src),'--output',str(out),*extra],capture_output=True,text=True)
+            return res,(json.loads(out.read_text()) if out.exists() else None)
+    def synthetic_rows(self):
+        rng=np.random.default_rng(11);rows=[]
+        for i in range(400):
+            cond='[1,3]' if i%2 else '[2,2]';dr=float(rng.choice([-8,-4,4,8]));di=float(rng.choice([-2,2])) if cond=='[1,3]' else 0.0
+            p=1/(1+math.exp(-(dr-3*(di/2))/5));choice='A' if rng.random()<p else 'B'
+            rows.append({'unique_prompt_id':f'p{i}','participant_group_id':'g1','horizon':'6','information_condition':cond,
+                         'reward_mean_difference':str(dr),'information_difference':str(di),'target_human_choice':choice,
+                         'arm_a_original_label':'A','arm_b_original_label':'B','arm_a_branch_probability_restricted':str(round(p,4))})
+        return rows
+    def test_fit_script_reports_equal_information_alpha_as_null(self):
+        res,data=self.run_fit_script(self.synthetic_rows())
+        self.assertEqual(res.returncode,0,res.stderr)
+        by_cond={f['group_key']['information_condition']:f for f in data['fits']}
+        self.assertIsNone(by_cond['[2,2]']['fit']['alpha_information_bonus'])
+        # True bonus is +3 toward the arm with fewer samples; guards the n_A-n_B sign conversion.
+        self.assertGreater(by_cond['[1,3]']['fit']['alpha_information_bonus'],0)
+        self.assertFalse(data['side_difference_present']);self.assertIsNone(by_cond['[1,3]']['fit']['side_bias'])
+        res,data=self.run_fit_script(self.synthetic_rows(),'--target','expected')
+        self.assertEqual(res.returncode,0,res.stderr)
+    def test_fit_script_rejects_missing_columns_and_values(self):
+        rows=self.synthetic_rows()
+        res,data=self.run_fit_script([{k:v for k,v in r.items() if k!='reward_mean_difference'} for r in rows])
+        self.assertNotEqual(res.returncode,0);self.assertIn('missing required columns',res.stderr);self.assertIsNone(data)
+        rows[5]['information_difference']='';rows[7]['reward_mean_difference']='nan'
+        res,data=self.run_fit_script(rows)
+        self.assertNotEqual(res.returncode,0);self.assertIn('2 invalid value',res.stderr);self.assertIsNone(data)
+        rows=self.synthetic_rows();rows[0]['target_human_choice']='Z'
+        res,data=self.run_fit_script(rows)
+        self.assertNotEqual(res.returncode,0);self.assertIn('neither arm label',res.stderr)
+
 if __name__=='__main__':unittest.main(verbosity=2)
