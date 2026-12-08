@@ -25,13 +25,14 @@ def write_rows(path,rows):
         w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
 
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--contexts',type=Path,default=HERE/'pilot_contexts_v2.csv');ap.add_argument('--out',type=Path,default=HERE);a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--contexts',type=Path,default=HERE/'pilot_contexts_v2.csv');ap.add_argument('--out',type=Path,default=HERE)
+    ap.add_argument('--expected-rows',type=int,default=400,help='Expected rows in the supplied pilot file (e.g. 390 after protected prompt suppression)');a=ap.parse_args()
     tokenizer=Tokenizer.from_file(str(ASSETS/'tokenizer.json'))
     config=json.loads((ASSETS/'config.json').read_text()); tok_config=json.loads((ASSETS/'tokenizer_config.json').read_text()); special=json.loads((ASSETS/'special_tokens_map.json').read_text())
     rows=list(csv.DictReader(a.contexts.open(encoding='utf-8',newline='')))
-    if len(rows)!=400: raise ValueError(f'Expected 400 existing pilot rows; found {len(rows)}')
+    if len(rows)!=a.expected_rows: raise ValueError(f'Expected {a.expected_rows} pilot rows; found {len(rows)}')
     ids=[r['unique_prompt_id'] for r in rows]
-    if len(set(ids))!=400: raise ValueError('Pilot prompt IDs are not unique')
+    if len(set(ids))!=a.expected_rows: raise ValueError('Pilot prompt IDs are not unique')
     label_data={}; lengths={v:[] for v in VARIANTS}; boundary=Counter(); roundtrip=Counter(); branch=Counter(); token_rows=[]
     choice_delimiter=' <<'
     delim=tokenizer.encode(choice_delimiter,add_special_tokens=False)
@@ -77,7 +78,7 @@ def main():
         'num_key_value_heads':config.get('num_key_value_heads'),'max_position_embeddings':config.get('max_position_embeddings'),
         'bos_token_id':bos,'eos_token_id':config.get('eos_token_id'),'pad_token_id':config.get('pad_token_id')},
       'special_tokens_map':special,'tokenizer_config_flags':{k:tok_config.get(k) for k in ['add_bos_token','add_eos_token','bos_token','eos_token','pad_token','model_max_length']},
-      'bos_check':'all 1,200 prompt encodings begin with configured BOS ID; candidate continuations encoded without BOS/EOS',
+      'bos_check':f'all {len(rows)*len(VARIANTS):,} prompt encodings begin with configured BOS ID; candidate continuations encoded without BOS/EOS',
       'response_delimiter':{'opening':{'string':choice_delimiter,'ids':delim.ids,'tokens':delim.tokens},
         'closing':{'string':'>>','ids':closing_delimiter.ids,'tokens':closing_delimiter.tokens}},
       'arm_label_tokenization':label_data,'prompt_length_tokens_by_variant':{k:summary(v) for k,v in lengths.items()},

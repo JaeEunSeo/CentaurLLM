@@ -21,6 +21,15 @@ from evaluate_minitaur_baseline import _load_model, score_choice_pair, VARIANTS
 from result_storage import RESULT_FIELDS, ResultSink
 
 
+def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit=0):
+    """Select matched, non-Psych-101 rows from the protected final split only."""
+    selected = [r for r in contexts.values() if r.get("split") == "Final Steering Evaluation"
+                and str(r.get("is_psych101_test", "")).lower() not in {"true", "1", "yes"}
+                and str(r.get("is_exact_test_provenance_transcript", "")).lower() not in {"true", "1", "yes"}
+                and (r["unique_prompt_id"], prompt_variant) in baselines]
+    return selected[:limit] if limit else selected
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--contexts", required=True, type=Path)
@@ -55,12 +64,7 @@ def main():
     with a.baseline.open(encoding="utf-8", newline="") as f:
         baselines = {(r["unique_prompt_id"], r["prompt_variant"]): r for r in csv.DictReader(f)}
     variant_column = VARIANTS[a.prompt_variant]
-    selected = [r for r in contexts.values() if r.get("split") == "Final Steering Evaluation"
-                and str(r.get("is_psych101_test", "")).lower() not in {"true", "1", "yes"}
-                and str(r.get("is_exact_test_provenance_transcript", "")).lower() not in {"true", "1", "yes"}
-                and (r["unique_prompt_id"], a.prompt_variant) in baselines]
-    if a.limit:
-        selected = selected[:a.limit]
+    selected = select_eligible_steering_contexts(contexts, baselines, a.prompt_variant, a.limit)
     if not selected:
         raise ValueError("No eligible Final Steering Evaluation contexts overlap the baseline; refusing empty or non-held-out steering")
     for r in selected:
