@@ -17,6 +17,16 @@ class SparseAutoencoder(nn.Module):
         self.encoder = nn.Linear(input_dim, dictionary_size)
         self.decoder = nn.Linear(dictionary_size, input_dim, bias=False)
         nn.init.kaiming_uniform_(self.decoder.weight, a=math.sqrt(5))
+        self.normalize_decoder()
+    @torch.no_grad()
+    def normalize_decoder(self):
+        """Keep every feature's decoder column at unit L2 norm (decoder.weight is [input_dim, dictionary_size])."""
+        w=self.decoder.weight; w.div_(w.norm(dim=0,keepdim=True).clamp_min(1e-8))
+    @torch.no_grad()
+    def remove_parallel_decoder_grad(self):
+        """Project out the gradient component along each decoder column so steps mostly rotate, not rescale, features."""
+        w=self.decoder.weight; g=w.grad
+        if g is not None: g.sub_((g*w).sum(dim=0,keepdim=True)*w)
     def encode(self, x):
         z = F.relu(self.encoder(x))
         if self.top_k is not None:
@@ -32,9 +42,19 @@ class SparseAutoencoder(nn.Module):
         loss=l2 + self.l1_coefficient*sparse if self.top_k is None else l2
         return {"loss":loss,"reconstruction_loss":l2,"sparsity_loss":sparse,"latent":z,"reconstruction":x_hat}
 
+NORMALIZATION_CONVENTION="per-dimension center, one shared scalar scale (mean per-dimension variance 1)"
+DECODER_NORM="unit L2 norm per feature column"
+
 def normalize_fit(x: torch.Tensor):
-    center=x.mean(dim=0); scale=x.std(dim=0, unbiased=False).clamp_min(1e-6)
-    return (x-center)/scale, center, scale
+    """Center per dimension, then divide by one shared scalar.
+
+    A shared scale keeps the residual stream's geometry, so a decoder column is the
+    feature's raw residual direction. `scale` is stored as a [hidden] vector holding
+    that one value so existing (x-center)/scale and scale*delta code broadcasts.
+    """
+    center=x.mean(dim=0); xc=x-center
+    scale=torch.full_like(center,float(xc.pow(2).mean().sqrt().clamp_min(1e-6)))
+    return xc/scale, center, scale
 
 def metrics(model, x, batch_size=2048, device=None):
     device=device or next(model.parameters()).device
@@ -64,7 +84,7 @@ def train_sae(train_path, validation_path, output_dir, expansion_factor=4, dicti
     model=SparseAutoencoder(train.shape[1],dsize,top_k=top_k,l1_coefficient=l1_coefficient).to(device)
     out=Path(output_dir);out.mkdir(parents=True,exist_ok=True); checkpoint=out/"sae_checkpoint.pt"; start_epoch=0
     training_config={"input_dim":train.shape[1],"dictionary_size":dsize,"top_k":top_k,"l1_coefficient":l1_coefficient,
-      "expansion_factor":dsize/train.shape[1],"epochs":epochs,"batch_size":batch_size,"learning_rate":learning_rate,"seed":seed,"device":device}
+      "expansion_factor":dsize/train.shape[1],"normalization":NORMALIZATION_CONVENTION,"decoder_norm":DECODER_NORM,"epochs":epochs,"batch_size":batch_size,"learning_rate":learning_rate,"seed":seed,"device":device}
     manifest=make_run_manifest(training_config,{"train_activation_sha256":file_sha256(train_path),"validation_activation_sha256":file_sha256(validation_path)})
     manifest_path=out/"sae_run_manifest.json"
     if checkpoint.exists() and not manifest_path.exists():raise ValueError("Existing SAE checkpoint has no run manifest; use a new output directory")
@@ -78,13 +98,15 @@ def train_sae(train_path, validation_path, output_dir, expansion_factor=4, dicti
     for epoch in range(start_epoch,epochs):
         model.train(); order=torch.randperm(len(train_n)); losses=[]
         for ids in order.split(batch_size):
-            xb=train_n[ids].to(device);opt.zero_grad(set_to_none=True);result=model(xb);result["loss"].backward();opt.step();losses.append(float(result["loss"].detach()))
+            xb=train_n[ids].to(device);opt.zero_grad(set_to_none=True);result=model(xb);result["loss"].backward()
+            model.remove_parallel_decoder_grad();opt.step();model.normalize_decoder();losses.append(float(result["loss"].detach()))
         model.eval();val_metrics=metrics(model,val_n,batch_size,device)
         history.append({"epoch":epoch,"train_loss":float(np.mean(losses)),"validation_mse":val_metrics["reconstruction_mse"],
           "validation_explained_variance":val_metrics["explained_variance"],"validation_mean_l0":val_metrics["mean_l0"],"validation_dead_features":val_metrics["dead_features"]})
         state={"model":model.state_dict(),"optimizer":opt.state_dict(),"epoch":epoch,
           "config":{"input_dim":train.shape[1],"dictionary_size":dsize,"top_k":top_k,"l1_coefficient":l1_coefficient,
-                    "expansion_factor":dsize/train.shape[1],"seed":seed},"normalization":{"center":center,"scale":scale},
+                    "expansion_factor":dsize/train.shape[1],"decoder_norm":DECODER_NORM,"seed":seed},
+          "normalization":{"center":center,"scale":scale,"convention":NORMALIZATION_CONVENTION},
           "run_manifest_fingerprint":manifest["manifest_fingerprint"]}
         tmp=checkpoint.with_suffix(checkpoint.suffix+".tmp");torch.save(state,tmp);tmp.replace(checkpoint)
     report={"status":"synthetic_or_real_input_sae_trained","checkpoint":str(checkpoint),"train_rows":len(train),"validation_rows":len(val),

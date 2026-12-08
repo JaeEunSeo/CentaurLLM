@@ -34,6 +34,8 @@ def main():
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
     p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature"], required=True)
     p.add_argument("--strength", type=float, default=0.0)
+    p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
+                   help="Must match the position the SAE activations were extracted at")
     p.add_argument("--clamp-value", type=float)
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
@@ -86,6 +88,9 @@ def main():
     layers = getattr(getattr(model, "model", None), "layers", None)
     if layers is None or not 0 <= a.layer < len(layers):
         raise ValueError(f"Layer {a.layer} is unavailable in loaded model")
+    delimiter_ids = tokenizer(" <<", add_special_tokens=False).input_ids
+    if a.token_position == "opening_delimiter" and len(delimiter_ids) != 1:
+        raise ValueError(f"Opening delimiter must be one token, got {delimiter_ids}")
     if conf["input_dim"] != model.config.hidden_size:
         raise ValueError("SAE hidden dimension does not match Minitaur")
     if a.layer != ckpt.get("config", {}).get("layer", a.layer):
@@ -94,7 +99,7 @@ def main():
     fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta"]
     sink = ResultSink(a.output, fields)
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
-                "layer": a.layer, "mode": a.mode, "strength": a.strength, "features": feats,
+                "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "features": feats,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "context_ids": [r["unique_prompt_id"] for r in selected]}
     manifest_path = a.output.with_suffix(a.output.suffix + ".run.json")
@@ -114,10 +119,15 @@ def main():
                 continue
             started = time.time()
             try:
-                # Apply the intervention once to the prompt prefill's final token;
-                # cached candidate-token forwards are scored without re-intervening.
-                with SAESteeringHook(model, a.layer, sae, feats, a.mode, a.strength,
-                                     token_index=-1, apply_once=True, **hook_kwargs):
+                # Intervene on exactly one forward pass: the prompt prefill's final token
+                # (prompt_last) or the shared " <<" step whose logits give the choice
+                # (opening_delimiter). Later candidate-token forwards are not modified.
+                if a.token_position == "opening_delimiter":
+                    for cand in (r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"]):
+                        if tokenizer(cand, add_special_tokens=False).input_ids[:1] != delimiter_ids:
+                            raise ValueError(f"Candidate {cand!r} does not start with the opening delimiter token")
+                with SAESteeringHook(model, a.layer, sae, feats, a.mode, a.strength, token_index=-1,
+                                     apply_on_call=1 if a.token_position == "opening_delimiter" else 0, **hook_kwargs):
                     score = score_choice_pair(model, tokenizer, r[variant_column],
                         r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"],
                         a.device, model.config.max_position_embeddings)
