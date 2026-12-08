@@ -21,13 +21,28 @@ from evaluate_minitaur_baseline import _load_model, score_choice_pair, VARIANTS
 from result_storage import RESULT_FIELDS, ResultSink
 
 
-def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit=0):
-    """Select matched, non-Psych-101 rows from the protected final split only."""
-    selected = [r for r in contexts.values() if r.get("split") == "Final Steering Evaluation"
+FINAL_SPLIT = "Final Steering Evaluation"
+# Feature Validation is allowed for selection-time measurements (e.g. SAE splice-in
+# KL/CE, strength choice) so they never touch the final held-out split.
+STEERING_SPLITS = (FINAL_SPLIT, "Feature Validation")
+
+
+def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit=0, split=FINAL_SPLIT):
+    """Select matched, non-Psych-101 rows from one protected evaluation split."""
+    if split not in STEERING_SPLITS:
+        raise ValueError(f"Steering split must be one of {STEERING_SPLITS}, got {split!r}")
+    selected = [r for r in contexts.values() if r.get("split") == split
                 and str(r.get("is_psych101_test", "")).lower() not in {"true", "1", "yes"}
                 and str(r.get("is_exact_test_provenance_transcript", "")).lower() not in {"true", "1", "yes"}
                 and (r["unique_prompt_id"], prompt_variant) in baselines]
     return selected[:limit] if limit else selected
+
+
+def paired_branch_kl(baseline_probability_a, steered_probability_a, eps=1e-12):
+    """KL(baseline || steered) between the two-way restricted branch distributions (nats)."""
+    p = min(max(float(baseline_probability_a), eps), 1 - eps)
+    q = min(max(float(steered_probability_a), eps), 1 - eps)
+    return p * math.log(p / q) + (1 - p) * math.log((1 - p) / (1 - q))
 
 
 def main():
@@ -37,14 +52,18 @@ def main():
                    help="Completed baseline CSV for the same contexts and variant")
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--layer", required=True, type=int)
-    p.add_argument("--features", required=True, help="Comma-separated SAE feature IDs")
+    p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only)")
     p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
-    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature"], required=True)
+    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature",
+                                       "reconstruction_only"], required=True,
+                   help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
     p.add_argument("--strength", type=float, default=0.0)
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
+    p.add_argument("--split", choices=STEERING_SPLITS, default=FINAL_SPLIT,
+                   help="Feature Validation for selection-time checks; Final Steering Evaluation only for frozen settings")
     p.add_argument("--clamp-value", type=float)
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
@@ -58,7 +77,10 @@ def main():
     if a.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no model download attempted")
     feats = [int(v) for v in a.features.split(",") if v.strip()]
-    if not feats or len(set(feats)) != len(feats):
+    if a.mode == "reconstruction_only":
+        if feats or a.strength != 0:
+            raise ValueError("reconstruction_only takes no --features and requires --strength 0")
+    elif not feats or len(set(feats)) != len(feats):
         raise ValueError("--features must contain unique integer IDs")
 
     with a.contexts.open(encoding="utf-8", newline="") as f:
@@ -66,15 +88,15 @@ def main():
     with a.baseline.open(encoding="utf-8", newline="") as f:
         baselines = {(r["unique_prompt_id"], r["prompt_variant"]): r for r in csv.DictReader(f)}
     variant_column = VARIANTS[a.prompt_variant]
-    selected = select_eligible_steering_contexts(contexts, baselines, a.prompt_variant, a.limit)
+    selected = select_eligible_steering_contexts(contexts, baselines, a.prompt_variant, a.limit, a.split)
     if not selected:
-        raise ValueError("No eligible Final Steering Evaluation contexts overlap the baseline; refusing empty or non-held-out steering")
+        raise ValueError(f"No eligible {a.split} contexts overlap the baseline; refusing empty or non-held-out steering")
     for r in selected:
         b=baselines[(r["unique_prompt_id"],a.prompt_variant)]
         if b.get("model_id")!=a.model_id or b.get("model_revision")!=a.revision:
             raise ValueError(f"Baseline model/revision mismatch for {r['unique_prompt_id']}")
-        if b.get("split")!="Final Steering Evaluation":
-            raise ValueError(f"Baseline row is not final evaluation data: {r['unique_prompt_id']}")
+        if b.get("split")!=a.split:
+            raise ValueError(f"Baseline row is not {a.split} data: {r['unique_prompt_id']}")
 
     ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
     conf = ckpt["config"]
@@ -105,10 +127,10 @@ def main():
         if have != want:
             raise ValueError(f"--{key.replace('_', '-')} {want!r} differs from the SAE checkpoint's {key} {have!r}")
 
-    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta"]
+    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl"]
     sink = ResultSink(a.output, fields)
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
-                "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "features": feats,
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "features": feats,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "context_ids": [r["unique_prompt_id"] for r in selected]}
     manifest_path = a.output.with_suffix(a.output.suffix + ".run.json")
@@ -171,7 +193,8 @@ def main():
                     "inference_seconds": time.time()-started, "inference_status": "ok",
                     "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),
                     "sae_checkpoint_sha256": __import__("hashlib").sha256(a.checkpoint.read_bytes()).hexdigest(),
-                    "paired_baseline_probability": base_p, "probability_delta": p_a-base_p})
+                    "paired_baseline_probability": base_p, "probability_delta": p_a-base_p,
+                    "paired_branch_kl": paired_branch_kl(base_p, p_a)})
                 sink.write(row)
             except Exception as exc:
                 err = a.output.with_name(a.output.stem + "_failed.jsonl")

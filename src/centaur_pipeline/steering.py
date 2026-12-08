@@ -22,7 +22,10 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     param=next(sae.parameters());h=x.reshape(-1,x.shape[-1]).to(device=param.device,dtype=param.dtype)
     center=torch.zeros(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_center is None else normalization_center.to(h)
     scale=torch.ones(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_scale is None else normalization_scale.to(h)
-    xn=(h-center)/scale;z=sae.encode(xn);znew=z.clone(); ids=torch.as_tensor(feature_ids,dtype=torch.long,device=z.device)
+    xn=(h-center)/scale;z=sae.encode(xn)
+    if mode=="reconstruction_only":  # splice-in check: whole residual replaced by the SAE reconstruction; no feature IDs
+        return (center+scale*sae.decode(z)).reshape(orig_shape).to(device=x.device,dtype=orig_dtype)
+    znew=z.clone(); ids=torch.as_tensor(feature_ids,dtype=torch.long,device=z.device)
     if ids.numel()==0:raise ValueError("At least one target feature is required")
     if torch.any(ids<0) or torch.any(ids>=z.shape[-1]):raise IndexError("Feature ID is out of bounds")
     if mode=="amplify":znew[:,ids]=z[:,ids]*(1.0+float(strength))
@@ -34,7 +37,6 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     elif mode=="replace":
         if replacement is None:raise ValueError("replace requires replacement latent values")
         znew[:,ids]=torch.as_tensor(replacement,device=z.device,dtype=z.dtype)
-    elif mode=="reconstruction_only":return (center+scale*sae.decode(z)).reshape(orig_shape).to(device=x.device,dtype=orig_dtype)
     elif mode=="random_feature":
         gen=torch.Generator(device=z.device).manual_seed(int(seed))
         candidates=torch.tensor([i for i in range(z.shape[-1]) if i not in set(ids.tolist())],device=z.device,dtype=torch.long)
