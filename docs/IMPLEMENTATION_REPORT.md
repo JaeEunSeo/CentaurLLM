@@ -6,7 +6,7 @@
 - Pipeline modules for baseline analysis, activation capture, SAE training, dictionary export, feature association discovery, steering hooks, paired behavior summaries, Wilson-style model fitting, and run provenance retained.
 - Added `scripts/evaluate_steering.py` for paired, frozen-model feature interventions against matching baseline rows.
 - Added `scripts/evaluate_behavior.py` for held-out paired baseline/intervention accuracy, NLL, condition effects, and participant-group bootstrap summaries.
-- Added `scripts/split_sae_train_validation.py` so SAE tuning uses a deterministic participant-grouped holdout inside the existing SAE Training split rather than borrowing Feature Validation or Final Steering data.
+- Implemented leakage-safe SAE internal splitting in `src/centaur_pipeline/data_split.py` and `scripts/split_sae_train_validation.py`: participant groups and exact prompt hashes from all three prompt variants form indivisible connected components; missing prompt metadata fails closed unless explicit legacy mode is requested. The split report includes component sizes, realized validation fraction, and group/prompt overlap checks.
 - Extended activation metadata and shard assembly for multiple named splits; added `scripts/build_feature_metadata.py` to join baseline probabilities/outcomes to activation metadata by unique prompt ID without copying prompt text, and enabled `.pt` tensors as `discover_features.py` input.
 - Corrected feature-association p-values to use Pearson correlation and added participant-cluster bootstrap intervals for discovery-selected candidates.
 - Added research, methodology, dataset, GPU, artifact, roadmap, validation, and handoff documentation.

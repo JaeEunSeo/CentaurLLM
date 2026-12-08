@@ -84,9 +84,18 @@ class TinyModelIntegration(unittest.TestCase):
         a=' <<A>>';b=' <<B>>'
         score=self.score(model,tok,prompt,a,b,'cpu',4096)
         expected_a=self.naive_seq_logprob(model,tok,prompt,a);expected_b=self.naive_seq_logprob(model,tok,prompt,b)
-        self.assertAlmostEqual(score['sequence_logprob_a'],expected_a,places=6)
-        self.assertLess(abs(score['sequence_logprob_b']-expected_b),2e-6)
+        self.assertEqual(score['candidate_ids_a'],tok.encode(a,False))
+        self.assertEqual(score['candidate_ids_b'],tok.encode(b,False))
+        # The cached path accumulates per-step float32 log probabilities, while
+        # the naive path sums full-sequence float32 values as Python floats.
+        # For these six-token candidates, the GPU-server discrepancy was
+        # 1.91e-6 at a score magnitude near 32 (well below one float32 ULP).
+        sequence_logprob_atol=5e-6
+        self.assertLessEqual(abs(score['sequence_logprob_a']-expected_a),sequence_logprob_atol)
+        self.assertLessEqual(abs(score['sequence_logprob_b']-expected_b),sequence_logprob_atol)
         self.assertAlmostEqual(score['branch_probability_a']+score['branch_probability_b'],1.0,places=7)
+        self.assertTrue(0<score['branch_probability_a']<1)
+        self.assertTrue(0<score['branch_probability_b']<1)
         self.assertTrue(0<score['branch_vocabulary_mass']<=1)
 
     def test_activation_position_and_hook_lifecycle(self):
@@ -239,11 +248,14 @@ class StatisticalAndManifestTests(unittest.TestCase):
         self.assertIn('behavioral proxy',result['lower_observed_mean_probability_proxy_note'])
         row['split']='Feature Discovery'
         with self.assertRaises(ValueError):summarize_paired_rows([row],n_boot=20)
-    def test_internal_sae_partition_keeps_participant_groups_and_is_reproducible(self):
+    def test_internal_sae_partition_keeps_participant_groups(self):
         import pandas as pd
         from centaur_pipeline.data_split import grouped_train_validation_indices
         meta=pd.DataFrame({'participant_group_id':[f'g{i}' for i in range(12) for _ in range(3)],
-          'split':['SAE Training']*36})
+          'split':['SAE Training']*36,
+          'full_prefix_prompt':[f'full-{i}' for i in range(36)],
+          'game_local_prompt':[f'local-{i}' for i in range(36)],
+          'game_local_with_instructions_prompt':[f'instructions-{i}' for i in range(36)]})
         tr,va=grouped_train_validation_indices(meta,.25,42)
         tr2,va2=grouped_train_validation_indices(meta,.25,42)
         self.assertEqual(va.tolist(),va2.tolist());self.assertEqual(tr.tolist(),tr2.tolist())
