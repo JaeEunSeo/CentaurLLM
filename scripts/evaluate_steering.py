@@ -106,6 +106,29 @@ def resolve_control_run(controls, target_feats, control_index, checkpoint_sha256
                    "control_targets": list(target_feats), "controls_fingerprint": controls.get("controls_fingerprint")}
 
 
+def targets_from_frozen(frozen, outcome, requested=()):
+    """Target feature IDs for `outcome` from C's frozen discovery file (only validated features).
+
+    With `requested`, those IDs are used but each must be a validated feature of the outcome.
+    Returns (feature IDs, manifest entries with the expected direction of each feature).
+    """
+    by_outcome = frozen.get("feature_ids_by_outcome") or {}
+    if outcome not in by_outcome:
+        raise ValueError(f"Frozen file has no outcome {outcome!r}; has {sorted(by_outcome)}")
+    value = by_outcome[outcome]
+    validated = [int(x) for x in value.split(",") if x.strip()] if isinstance(value, str) else [int(x) for x in value]
+    feats = list(requested) if requested else validated
+    if not feats:
+        raise ValueError(f"No validated {outcome} features in the frozen file; nothing to steer")
+    extra = [f for f in feats if f not in validated]
+    if extra:
+        raise ValueError(f"Features {extra} are not validated {outcome} features in the frozen file")
+    directions = {int(f["feature_id"]): int(f["expected_direction"]) for f in frozen.get("features", [])
+                  if f.get("outcome") == outcome}
+    return feats, {"frozen_outcome": outcome, "expected_direction": {str(f): directions.get(f) for f in feats},
+                   "frozen_fingerprint": frozen.get("frozen_fingerprint")}
+
+
 def resolve_direction_control(target_mode, control_index, target_feats):
     """Hook settings for random-direction control `control_index` of a target run (C-03)."""
     if target_mode == "reconstruction_only":
@@ -187,7 +210,10 @@ def main():
                    help="Completed baseline CSV for the same contexts and variant")
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--layer", required=True, type=int)
-    p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only)")
+    p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only); "
+                   "with --frozen, a subset of the validated features")
+    p.add_argument("--frozen", type=Path, help="C's frozen discovery JSON; targets come from feature_ids_by_outcome[--outcome]")
+    p.add_argument("--outcome", choices=["directed", "random"], help="which frozen outcome's features to steer (with --frozen)")
     p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
@@ -228,6 +254,14 @@ def main():
     if a.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no model download attempted")
     feats = [int(v) for v in a.features.split(",") if v.strip()]
+    frozen_info = {}
+    if (a.frozen is None) != (a.outcome is None):
+        raise ValueError("--frozen and --outcome must be given together")
+    if a.frozen is not None:
+        if a.mode == "reconstruction_only":
+            raise ValueError("reconstruction_only takes no target features")
+        feats, frozen_info = targets_from_frozen(json.loads(a.frozen.read_text(encoding="utf-8")), a.outcome, feats)
+        frozen_info["frozen_sha256"] = file_sha256(a.frozen)
     if a.mode == "reconstruction_only":
         if feats or a.strength != 0:
             raise ValueError("reconstruction_only takes no --features and requires --strength 0")
@@ -328,7 +362,7 @@ def main():
                 "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
                 "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
                 "model_device_map": model_device_map, "input_device": str(input_device),
-                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats, **role_info,
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats, **role_info, **frozen_info,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "input_fingerprints": {"contexts_csv_sha256": contexts_fingerprint,
                     "baseline_csv_sha256": file_sha256(a.baseline),

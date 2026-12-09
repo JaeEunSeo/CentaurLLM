@@ -69,6 +69,15 @@ class ScriptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'differ from --features'):self.runner.resolve_control_run(rec,[21],0,'abc')
         with self.assertRaisesRegex(ValueError,'different SAE checkpoint'):self.runner.resolve_control_run(rec,[20],0,'zzz')
         with self.assertRaisesRegex(ValueError,'control-index'):self.runner.resolve_control_run(rec,[20],3,'abc')
+    def test_targets_from_frozen(self):
+        fz={'feature_ids_by_outcome':{'directed':'20,22','random':''},'frozen_fingerprint':'ff',
+            'features':[{'feature_id':20,'outcome':'directed','expected_direction':1},{'feature_id':22,'outcome':'directed','expected_direction':-1}]}
+        feats,info=self.runner.targets_from_frozen(fz,'directed')
+        self.assertEqual(feats,[20,22]);self.assertEqual(info,{'frozen_outcome':'directed','expected_direction':{'20':1,'22':-1},'frozen_fingerprint':'ff'})
+        self.assertEqual(self.runner.targets_from_frozen(fz,'directed',[22])[0],[22])
+        with self.assertRaisesRegex(ValueError,'not validated'):self.runner.targets_from_frozen(fz,'directed',[21])
+        with self.assertRaisesRegex(ValueError,'nothing to steer'):self.runner.targets_from_frozen(fz,'random')
+        with self.assertRaisesRegex(ValueError,'no outcome'):self.runner.targets_from_frozen({'feature_ids_by_outcome':{}},'random')
     def test_cli_writes_once(self):
         with tempfile.TemporaryDirectory() as d:
             ck=Path(d)/'sae.pt';torch.save(self.ckpt,ck);out=Path(d)/'controls.json'
