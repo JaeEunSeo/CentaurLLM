@@ -2,14 +2,17 @@
 # Role B end to end: activations (2 GPUs) -> layer choice -> SAE grid -> final SAE -> latents for C.
 # Every stage skips itself when its output exists, so re-running after a crash resumes.
 #
-#   PRIVATE=/data/centaur VARIANT=game_local_with_instructions bash scripts/run_b_pipeline.sh
+#   PRIVATE=/data/centaur VARIANT=full_prefix bash scripts/run_b_pipeline.sh
 #
-# Required: PRIVATE (holds contexts.csv), VARIANT (the prompt variant A fixed).
+# Required: PRIVATE (holds A's context files), VARIANT (the prompt variant A fixed).
+# A ships SAE Training separately: SAE_CONTEXTS (SAE Training only) and CONTEXTS
+# (Feature Discovery + Feature Validation). Override either path if the names differ.
 # Optional: BASELINE (A's baseline CSV, improves layer choice), GPUS, LAYERS, DICT_SIZES, TOP_KS.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${PRIVATE:?set PRIVATE}" "${VARIANT:?set VARIANT}"
-CONTEXTS="${CONTEXTS:-$PRIVATE/contexts.csv}"
+CONTEXTS="${CONTEXTS:-$PRIVATE/context_filtered.csv}"
+SAE_CONTEXTS="${SAE_CONTEXTS:-$PRIVATE/context_sae_training_filtered.csv}"
 GPUS=(${GPUS:-0 1})
 LAYERS="${LAYERS:-8,10,12,14,16,18,20}"
 POSITION="${POSITION:-opening_delimiter}"    # must match evaluate_steering.py --token-position
@@ -20,10 +23,11 @@ SPLITS=("SAE Training" "Feature Discovery" "Feature Validation")   # never Final
 if [ -z "${SKIP_EXTRACT:-}" ]; then
   for split in "${SPLITS[@]}"; do
     tag="${split// /_}"; [ -f "$ACT/$tag.done" ] && continue
+    ctx="$CONTEXTS"; [ "$split" = "SAE Training" ] && ctx="$SAE_CONTEXTS"
     pids=()
     for i in "${!GPUS[@]}"; do
       CUDA_VISIBLE_DEVICES="${GPUS[$i]}" python scripts/extract_activations.py \
-        --contexts "$CONTEXTS" --layers "$LAYERS" --prompt-variant "$VARIANT" --split "$split" \
+        --contexts "$ctx" --layers "$LAYERS" --prompt-variant "$VARIANT" --split "$split" \
         --token-position "$POSITION" --output-dir "$ACT/$tag" --device cuda \
         --num-shards "${#GPUS[@]}" --shard-index "$i" > "$OUT/logs/extract_${tag}_$i.log" 2>&1 &
       pids+=($!)
@@ -45,10 +49,10 @@ fi
 LAYER=$(python -c "import json;print(json.load(open('$SEL/layer_selection.json'))['chosen_layer'])")
 echo "layer=$LAYER"
 
-# 3. Internal participant-grouped validation split.
+# 3. Internal split: participant groups plus exact prompt hashes of all three variants (no prompt leakage).
 [ -f "$OUT/sae_split/internal_split_report.json" ] || python scripts/split_sae_train_validation.py \
   --activations "$SEL/layer_${LAYER}_train.pt" --metadata "$SEL/layer_${LAYER}_train_metadata.csv" \
-  --output-dir "$OUT/sae_split" --validation-fraction 0.1 --seed 42
+  --contexts "$SAE_CONTEXTS" --output-dir "$OUT/sae_split" --validation-fraction 0.1 --seed 42
 N=$(python -c "import json;print(json.load(open('$OUT/sae_split/internal_split_report.json'))['train_rows'])")
 
 # 4. SAE grid. Budget is about 10k Adam steps regardless of dataset size; dictionaries stay <= N/8.

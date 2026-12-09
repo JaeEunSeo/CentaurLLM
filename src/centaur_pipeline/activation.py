@@ -39,7 +39,7 @@ def extract_one(model, tokenizer, prompt, layers, token_position="opening_delimi
         return hook
     try:
         for i in resolved: handles.append(blocks[i].register_forward_hook(hook_for(i)))
-        model(input_ids=ids.to(device), use_cache=False, return_dict=True)
+        model.model(input_ids=ids.to(device), use_cache=False)  # backbone only: skip lm_head logits
     finally:
         for handle in handles: handle.remove()
     if len(captures) != len(resolved): raise RuntimeError("One or more selected layer hooks did not fire")
