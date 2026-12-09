@@ -83,6 +83,26 @@ def clamp_floor(sae, checkpoint, feature_ids, strength, statistic="max", clamp_v
                    "clamp_latent_value": floor.tolist()}
 
 
+def resolve_control_run(controls, target_feats, control_index, checkpoint_sha256):
+    """Features to steer for feature-control run `control_index` from a select_matched_controls.py file.
+
+    The file must have been built for exactly these targets and this SAE checkpoint, so a
+    control run can never be paired with the wrong target. Returns (features, run_info entries).
+    """
+    if controls.get("target_feature_ids") != list(target_feats):
+        raise ValueError(f"Controls file targets {controls.get('target_feature_ids')} differ from --features {list(target_feats)}")
+    if controls.get("sae_checkpoint_sha256") != checkpoint_sha256:
+        raise ValueError("Controls file was built from a different SAE checkpoint")
+    sets = controls.get("control_sets") or []
+    if not 0 <= control_index < len(sets):
+        raise ValueError(f"--control-index must be in [0, {len(sets) - 1}]")
+    feats = [int(f) for f in sets[control_index]]
+    if len(feats) != len(target_feats) or set(feats) & set(target_feats):
+        raise ValueError("Control set must have one non-target feature per target")
+    return feats, {"run_role": "feature_control", "control_index": control_index,
+                   "control_targets": list(target_feats), "controls_fingerprint": controls.get("controls_fingerprint")}
+
+
 def check_intervention_step(token_position, branch_index):
     """Opening-delimiter intervention must predict the first diverging choice token."""
     if token_position == "opening_delimiter" and branch_index != 1:
@@ -169,6 +189,8 @@ def main():
                    help="Feature Validation for selection-time checks; Final Steering Evaluation only for frozen settings")
     p.add_argument("--clamp-value", type=float,
                    help="clamp_positive only: one absolute latent floor for all features, instead of --strength x reference")
+    p.add_argument("--controls", type=Path, help="select_matched_controls.py output; run a matched feature control instead of the targets")
+    p.add_argument("--control-index", type=int, help="which control set (0..n-1) to run with --controls")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     p.add_argument("--model-sharding", choices=["single", "two-gpu"], default="single")
@@ -194,6 +216,10 @@ def main():
             raise ValueError("reconstruction_only takes no --features and requires --strength 0")
     elif not feats or len(set(feats)) != len(feats):
         raise ValueError("--features must contain unique integer IDs")
+    if (a.controls is None) != (a.control_index is None):
+        raise ValueError("--controls and --control-index must be given together")
+    if a.controls is not None and a.mode == "reconstruction_only":
+        raise ValueError("reconstruction_only has no target features to control for")
 
     with a.contexts.open(encoding="utf-8", newline="") as f:
         contexts = {r["unique_prompt_id"]: r for r in csv.DictReader(f)}
@@ -211,6 +237,11 @@ def main():
             raise ValueError(f"Baseline row is not {a.split} data: {r['unique_prompt_id']}")
 
     ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+    ckpt_sha256 = file_sha256(a.checkpoint)
+    role_info = {"run_role": "target" if feats else "reconstruction_only"}
+    if a.controls is not None:
+        feats, role_info = resolve_control_run(json.loads(a.controls.read_text(encoding="utf-8")),
+                                               feats, a.control_index, ckpt_sha256)
     conf = ckpt["config"]
     sae = SparseAutoencoder(conf["input_dim"], conf["dictionary_size"], conf.get("top_k"), conf.get("l1_coefficient", 0.0))
     sae.load_state_dict(ckpt["model"])
@@ -274,7 +305,7 @@ def main():
                 "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
                 "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
                 "model_device_map": model_device_map, "input_device": str(input_device),
-                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats,
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats, **role_info,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "input_fingerprints": {"contexts_csv_sha256": contexts_fingerprint,
                     "baseline_csv_sha256": file_sha256(a.baseline),
@@ -366,7 +397,7 @@ def main():
                     "model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
                     "inference_seconds": time.time()-started, "inference_status": "ok",
                     "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),
-                    "sae_checkpoint_sha256": __import__("hashlib").sha256(a.checkpoint.read_bytes()).hexdigest(),
+                    "sae_checkpoint_sha256": ckpt_sha256,
                     "paired_baseline_probability": base_p, "probability_delta": p_a-base_p,
                     "paired_branch_kl": paired_branch_kl(base_p, p_a)})
                 sink.write(row)
