@@ -93,6 +93,23 @@ bash artifacts/minitaur_baseline/run_baseline.sh pilot400
 
 The evaluator writes each successful context/variant row to CSV and fsyncs it immediately. Re-running the same command resumes by `(unique_prompt_id, prompt_variant)` and avoids duplicate results. Errors go to a sibling `*_failed.csv`; an OOM is recorded and stops the run without removing completed rows. No context is silently truncated: the evaluator checks the model context limit and records a failure if a prompt plus candidate does not fit.
 
+### Long-context prefill memory mode
+
+The default `--prefill-mode full` preserves the original one-call prompt prefill. The evaluator calls the transformer backbone and applies the vocabulary head only to the final prompt hidden state; it does not generate vocabulary logits for every prompt token. For long contexts, `--prefill-mode chunked --prefill-chunk-size 512` bounds transient prefill activations while retaining the complete prompt KV cache. Chunk boundaries use absolute position IDs and an all-ones attention mask covering the BOS token and every key seen so far. Candidate continuation scoring and both probability definitions are unchanged. Chunking does not reduce model weights or the final KV-cache size, so it may not prevent every OOM. Prompt truncation is never used.
+
+Example for the 390-row pilot, scoring the longest variant first:
+
+```bash
+python artifacts/minitaur_baseline/evaluate_minitaur_baseline.py \
+  --contexts outputs/team_handoff_final/context_pilot_gpu_390.csv \
+  --output outputs/team_handoff_final/baseline_390_full_prefix_chunked512.csv \
+  --variants full_prefix --device cuda --dtype bfloat16 \
+  --attn-implementation sdpa --local-files-only \
+  --prefill-mode chunked --prefill-chunk-size 512
+```
+
+`prefill_mode` and the effective chunk size are recorded in the run manifest/config fingerprint. Use a new output path when changing modes or chunk sizes; incompatible run configurations are rejected on resume/merge. Synthetic equivalence tests are not a GPU-server validation; confirm memory use on the target server before launching the complete pilot.
+
 ## Evaluator probability definitions
 
 The official Centaur evaluation code uses completion-only language-model loss; it does not implement a two-arm choice probability. This project reports two separately defined measures:
