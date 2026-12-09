@@ -42,7 +42,7 @@ def _cluster_bootstrap_corr(x, y, groups, n_boot, rng):
     return float(np.quantile(values,.025)),float(np.quantile(values,.975))
 
 def discover_feature_associations(activations, metadata, split_column="split", discovery_split="Feature Discovery",
-                                  validation_split="Feature Validation", outcomes=("horizon","more_informative_arm_choice_probability","lower_mean_arm_choice_probability"),
+                                  validation_split="Feature Validation", outcomes=("horizon","more_informative_arm_choice_probability","lower_observed_mean_arm_choice_probability"),
                                   nuisance=("experiment_id","information_condition","reward_mean_difference","prompt_token_length","participant_group_id"),
                                   n_boot=500, seed=42):
     """Fit discovery correlations on one split; lock candidate IDs and test on validation split.
@@ -57,8 +57,10 @@ def discover_feature_associations(activations, metadata, split_column="split", d
     allowed={discovery_split,validation_split}
     if not set(meta[split_column].dropna()).issubset(allowed):raise ValueError("Discovery function rejects Final Steering Evaluation and Psych101 holdout rows")
     rng=np.random.default_rng(seed); results=[]
+    missing = [o for o in outcomes if o not in meta.columns] # outcome columns missing 오류
+    if missing:
+        raise ValueError(f"Missing outcome columns: {missing}; available: {sorted(meta.columns)}")
     for outcome in outcomes:
-        if outcome not in meta:continue
         for f in range(acts.shape[1]):
             row={"feature_id":f,"outcome":outcome,"discovery_n":0,"validation_n":0,"discovery_r":None,"validation_r":None,"discovery_p":None,"validation_p":None}
             for split, prefix in ((discovery_split,"discovery"),(validation_split,"validation")):

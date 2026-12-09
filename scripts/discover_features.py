@@ -11,7 +11,7 @@ acts=torch.load(act_path,map_location='cpu',weights_only=True).numpy() if act_pa
 with open(a.metadata,encoding='utf-8',newline='') as f:meta=list(csv.DictReader(f))
 import pandas as pd
 for row in meta:
-    for c in ('horizon','reward_mean_difference','prompt_token_length','more_informative_arm_choice_probability','lower_mean_arm_choice_probability'):
+    for c in ('horizon','reward_mean_difference','prompt_token_length','more_informative_arm_choice_probability','lower_observed_mean_arm_choice_probability'):
         if row.get(c,'')!='':row[c]=float(row[c])
 res=discover_feature_associations(acts,pd.DataFrame(meta),discovery_split=a.discovery_split,validation_split=a.validation_split)
 Path(a.output).parent.mkdir(parents=True,exist_ok=True);Path(a.output).write_text(json.dumps(res,indent=2)+'\n',encoding='utf-8');print(f'Feature-outcome tests: {len(res)}')
