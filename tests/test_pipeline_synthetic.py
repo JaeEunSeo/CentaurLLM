@@ -220,7 +220,11 @@ class TinyModelIntegration(unittest.TestCase):
         c=ckpt['config']
         self.assertEqual((c['layer'],c['token_position'],c['prompt_variant']),(14,'opening_delimiter','full_prefix'))
         self.assertEqual(c['train_activation_sha256'],train_hash)
-        st=ckpt['feature_stats'];self.assertEqual(st['max'].shape,(24,));self.assertEqual(st['rows'],60)
+        # B-09: stats cover the whole outer SAE Training split (train + internal validation rows).
+        st=ckpt['feature_stats'];self.assertEqual(st['max'].shape,(24,));self.assertEqual(st['rows'],300)
+        self.assertEqual(st['split'],'SAE Training (train + internal validation)')
+        self.assertEqual(st['fired_rows'].dtype,torch.long)
+        self.assertTrue(torch.equal(st['fired_rows'],torch.round(st['frequency']*300).long()))
         fired=st['frequency']>0
         self.assertTrue(torch.all(st['p50'][fired]<=st['p99'][fired]+1e-6))
         self.assertTrue(torch.all(st['p99'][fired]<=st['max'][fired]+1e-6))

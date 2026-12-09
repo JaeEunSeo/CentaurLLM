@@ -110,7 +110,7 @@ cat > "$H/config.json" <<EOF
 {"layer": $LAYER, "token_position": "$POSITION", "prompt_variant": "$VARIANT", "dictionary_size": $BEST_D,
  "top_k": $BEST_K, "epochs": $EPOCHS, "batch_size": $BATCH, "lr": $LR, "seed": 42, "train_rows": $N,
  "normalization": "per-dimension center + one shared scalar scale, stored in sae_checkpoint.pt['normalization']",
- "feature_stats": "per-feature frequency/max/p50/p90/p99 (internal validation, normalized latent units) in sae_checkpoint.pt['feature_stats']",
+ "feature_stats": "per-feature frequency/fired_rows/max/p50/p90/p99 (whole SAE Training split, normalized latent units) in sae_checkpoint.pt['feature_stats']",
  "git_commit": "$(git rev-parse HEAD)"}
 EOF
 (cd "$H" && sha256sum *.pt *.json *.csv > SHA256SUMS)

@@ -58,7 +58,7 @@ FEATURE_STAT_QUANTILES=(0.5,0.9,0.99)
 
 @torch.no_grad()
 def feature_activation_stats(model, x, batch_size=2048, device=None, column_chunk=1024):
-    """Per-feature activation statistics on held-out rows, in normalized SAE latent units.
+    """Per-feature activation statistics over the given rows, in normalized SAE latent units.
 
     `max` and `p50/p90/p99` are taken over the rows where the feature fired (z>0); a
     feature that never fired has frequency 0, max 0 and NaN quantiles. In residual
@@ -66,7 +66,7 @@ def feature_activation_stats(model, x, batch_size=2048, device=None, column_chun
     """
     device=device or next(model.parameters()).device
     z=torch.cat([model.encode(b.to(device)).cpu() for b in x.split(batch_size)])
-    fired=z>0; out={"frequency":fired.float().mean(0),"max":z.max(0).values}
+    fired=z>0; out={"frequency":fired.float().mean(0),"fired_rows":fired.sum(0),"max":z.max(0).values}
     pos=z.masked_fill(~fired,float("nan")); qs=torch.tensor(FEATURE_STAT_QUANTILES)
     q=torch.cat([torch.nanquantile(pos[:,i:i+column_chunk],qs,dim=0) for i in range(0,z.shape[1],column_chunk)],dim=1)
     for j,qv in enumerate(FEATURE_STAT_QUANTILES): out[f"p{int(round(qv*100))}"]=q[j]
@@ -156,9 +156,12 @@ def train_sae(train_path, validation_path, output_dir, expansion_factor=4, dicti
         save({"model":model.state_dict(),"optimizer":opt.state_dict(),"epoch":epoch,"config":ckpt_config,
           "normalization":{"center":center,"scale":scale,"convention":NORMALIZATION_CONVENTION},
           "rows_since_fired":rows_since_fired.cpu(),"run_manifest_fingerprint":manifest["manifest_fingerprint"]})
-    # Per-feature activation scale on held-out rows, for additive steering strengths.
+    # Per-feature activation scale for steering strengths and matched controls. Uses every
+    # outer SAE Training row (train + internal validation): rare features fire on too few
+    # internal-validation rows for a stable max, and no other split is touched.
     model.eval(); state=torch.load(checkpoint,map_location="cpu",weights_only=False)
-    state["feature_stats"]={"split":"internal_validation",**feature_activation_stats(model,val_n,batch_size,device)}
+    state["feature_stats"]={"split":"SAE Training (train + internal validation)",
+                            **feature_activation_stats(model,torch.cat([train_n,val_n]),batch_size,device)}
     save(state)
     report={"status":"synthetic_or_real_input_sae_trained","checkpoint":str(checkpoint),"train_rows":len(train),"validation_rows":len(val),
       "config":training_config,"run_manifest_fingerprint":manifest["manifest_fingerprint"],
