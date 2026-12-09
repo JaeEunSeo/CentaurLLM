@@ -432,7 +432,8 @@ class StatisticalAndManifestTests(unittest.TestCase):
         self.assertTrue(result['fit']['success'])
         self.assertLess(abs(result['fit']['alpha_information_bonus']-result['true']['alpha']),1.5)
         self.assertLess(abs(result['fit']['sigma_decision_noise_scale']-result['true']['sigma']),2.5)
-        p=choice_probability(np.array([0,0]),np.array([1,-1]),np.array([0,0]),2,0,1)
+        self.assertLess(abs(result['fit']['first_label_bias']-result['true']['first_label_bias']),1.5)
+        p=choice_probability(np.array([0,0]),np.array([1,-1]),2,0,1)
         self.assertGreater(p[0],p[1])
     def test_manifest_mismatch_refuses_resume(self):
         with tempfile.TemporaryDirectory() as d:
@@ -636,15 +637,17 @@ class StatisticalAndManifestTests(unittest.TestCase):
 class WilsonFitValidationTests(unittest.TestCase):
     def test_equal_information_group_reports_alpha_as_not_identifiable(self):
         rng=np.random.default_rng(3);x=rng.choice([-8,-4,4,8],60).astype(float);y=(x>0).astype(float)
-        fit=fit_wilson_model(x,np.zeros(60),np.zeros(60),y)
+        fit=fit_wilson_model(x,np.zeros(60),y)
         self.assertIsNone(fit['alpha_information_bonus']);self.assertFalse(fit['alpha_identifiable'])
-        self.assertIsNone(fit['side_bias']);self.assertFalse(fit['side_bias_identifiable'])
+        self.assertTrue(fit['first_label_bias_fitted']);self.assertIsNotNone(fit['first_label_bias'])
+        off=fit_wilson_model(x,np.zeros(60),y,fit_first_label_bias=False)
+        self.assertIsNone(off['first_label_bias']);self.assertFalse(off['first_label_bias_fitted'])
         self.assertGreater(fit['sigma_decision_noise_scale'],0)
     def test_non_finite_or_all_zero_covariates_are_rejected(self):
         y=np.array([1.,0.,1.,0.])
-        with self.assertRaises(ValueError):fit_wilson_model([1.,np.nan,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y)
-        with self.assertRaises(ValueError):fit_wilson_model([0.]*4,[0.]*4,[0.]*4,y)
-        with self.assertRaises(ValueError):fit_wilson_model([1.,-1.,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y,expected_probabilities=[.5,np.nan,.5,.5])
+        with self.assertRaises(ValueError):fit_wilson_model([1.,np.nan,2.,3.],[1.,-1.,1.,-1.],y)
+        with self.assertRaisesRegex(ValueError,'all zero'):fit_wilson_model([0.]*4,[0.]*4,y)
+        with self.assertRaises(ValueError):fit_wilson_model([1.,-1.,2.,3.],[1.,-1.,1.,-1.],y,expected_probabilities=[.5,np.nan,.5,.5])
 
     def run_fit_script(self,rows,*extra):
         with tempfile.TemporaryDirectory() as td:
@@ -670,13 +673,13 @@ class WilsonFitValidationTests(unittest.TestCase):
         # True bonus is +3 toward the arm with fewer samples; guards the n_A-n_B sign conversion.
         self.assertGreater(by_cond['[1,3]']['fit']['alpha_information_bonus'],0)
         # Default B = bias toward arm A (first-named label); no bias was simulated.
-        self.assertEqual(data['bias_term'],'first_label');self.assertLess(abs(by_cond['[1,3]']['fit']['side_bias']),1.5)
+        self.assertEqual(data['bias_term'],'first_label');self.assertLess(abs(by_cond['[1,3]']['fit']['first_label_bias']),1.5)
         res,data=self.run_fit_script(self.synthetic_rows(),'--target','expected')
         self.assertEqual(res.returncode,0,res.stderr)
         res,data=self.run_fit_script(self.synthetic_rows(),'--bias-term','none')
-        self.assertIsNone(data['fits'][0]['fit']['side_bias']);self.assertIn('not fitted',data['fits'][0]['notes'][-1])
+        self.assertIsNone(data['fits'][0]['fit']['first_label_bias']);self.assertIn('not fitted',data['fits'][0]['notes'][-1])
         res,data=self.run_fit_script(self.synthetic_rows(),'--bias-term','side_column')
-        self.assertFalse(data['side_difference_present']);self.assertIsNone(data['fits'][0]['fit']['side_bias'])
+        self.assertNotEqual(res.returncode,0)          # the side option was removed: transcripts have no side position
     def test_first_label_bias_is_recovered(self):
         rng=np.random.default_rng(5);rows=[]
         for i in range(1500):
@@ -687,7 +690,7 @@ class WilsonFitValidationTests(unittest.TestCase):
                          'arm_a_original_label':'A','arm_b_original_label':'B'})
         res,data=self.run_fit_script(rows)
         self.assertEqual(res.returncode,0,res.stderr)
-        self.assertTrue(2<data['fits'][0]['fit']['side_bias']<6)
+        self.assertTrue(2<data['fits'][0]['fit']['first_label_bias']<6)
     def test_fit_script_rejects_missing_columns_and_values(self):
         rows=self.synthetic_rows()
         res,data=self.run_fit_script([{k:v for k,v in r.items() if k!='reward_mean_difference'} for r in rows])
