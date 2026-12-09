@@ -9,7 +9,7 @@ def random_unit_direction(dim, seed):
     return v/v.norm()
 
 def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_value=None, replacement=None,
-                     normalization_center=None, normalization_scale=None, seed=42, add_reference=None,
+                     normalization_center=None, normalization_scale=None, add_reference=None,
                      target_mode=None, direction_seed=None):
     """Modify chosen SAE latents and add decoder delta to original activation.
 
@@ -20,7 +20,7 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     z'_i = z_i + strength * add_reference_i, where add_reference holds one
     held-out activation scale per target feature (e.g. its max or p99 from the
     checkpoint's feature_stats); it moves the residual even where the feature is
-    off. clamp_positive sets z'_i = max(z_i, c_i): `clamp_value` is one value for
+    off. clamp_floor sets z'_i = max(z_i, c_i): `clamp_value` is one value for
     all target features or one per feature (e.g. strength * max from feature_stats).
 
     `random_direction` is the same-size control for a target intervention: it computes
@@ -39,7 +39,7 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
             raise ValueError("random_direction needs the target's intervention mode as target_mode")
         if direction_seed is None:raise ValueError("random_direction requires direction_seed")
         target=intervene_latent(sae,x,feature_ids,target_mode,strength,clamp_value,replacement,
-                                normalization_center,normalization_scale,seed,add_reference)
+                                normalization_center,normalization_scale,add_reference)
         flat=x.reshape(-1,x.shape[-1]).double()
         norms=(target.reshape(-1,x.shape[-1]).double()-flat).norm(dim=-1,keepdim=True)
         u=random_unit_direction(x.shape[-1],direction_seed).to(flat.device)
@@ -63,8 +63,8 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
         if not torch.all(torch.isfinite(ref)) or torch.any(ref<=0):raise ValueError("add_reference values must be finite and positive")
         znew[:,ids]=z[:,ids]+float(strength)*ref
     elif mode in {"ablate","suppress_to_zero"}:znew[:,ids]=0
-    elif mode=="clamp_positive":
-        if clamp_value is None:raise ValueError("clamp_positive requires clamp_value (one value or one per feature)")
+    elif mode=="clamp_floor":
+        if clamp_value is None:raise ValueError("clamp_floor requires clamp_value (one value or one per feature)")
         c=torch.as_tensor(clamp_value,device=z.device,dtype=z.dtype).reshape(-1)
         if c.numel()==1:c=c.expand(ids.numel())
         if c.numel()!=ids.numel():raise ValueError("clamp_value needs one value or one value per target feature")
@@ -73,18 +73,6 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     elif mode=="replace":
         if replacement is None:raise ValueError("replace requires replacement latent values")
         znew[:,ids]=torch.as_tensor(replacement,device=z.device,dtype=z.dtype)
-    elif mode=="random_feature":
-        gen=torch.Generator(device=z.device).manual_seed(int(seed))
-        candidates=torch.tensor([i for i in range(z.shape[-1]) if i not in set(ids.tolist())],device=z.device,dtype=torch.long)
-        if not len(candidates):raise ValueError("No non-target feature available for random-feature control")
-        random_id=int(candidates[torch.randint(len(candidates),(1,),generator=gen,device=z.device)])
-        znew[:,random_id]=0
-    elif mode=="matched_random_feature":
-        gen=torch.Generator(device=z.device).manual_seed(int(seed))
-        candidates=torch.tensor([i for i in range(z.shape[-1]) if i not in set(ids.tolist())],device=z.device,dtype=torch.long)
-        if not len(candidates):raise ValueError("No non-target feature available for matched random-feature control")
-        random_id=int(candidates[torch.randint(len(candidates),(1,),generator=gen,device=z.device)])
-        znew[:,random_id]=z[:,random_id]*(1.0-float(strength))
     else:raise ValueError(f"Unknown intervention mode: {mode}")
     delta=scale*(sae.decode(znew)-sae.decode(z))
     # Add the delta in the original precision so untouched coordinates of x are

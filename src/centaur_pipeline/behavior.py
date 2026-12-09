@@ -83,7 +83,7 @@ OUTCOME_SPECS={
     "random":{"condition":"Equal Information","probability":"lower_observed_mean_arm_branch_probability"},
 }
 # Sign of the intended latent change: raising a feature vs. lowering it.
-INTERVENTION_SIGN={"add":1,"clamp_positive":1,"amplify":1,"ablate":-1,"suppress_to_zero":-1,"suppress":-1}
+INTERVENTION_SIGN={"add":1,"clamp_floor":1,"amplify":1,"ablate":-1,"suppress_to_zero":-1,"suppress":-1}
 
 def _float(value):
     try:v=float(value)

@@ -45,7 +45,7 @@ def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit
 
 
 def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
-    """Per-feature activation scale for --mode add and clamp_positive, from the checkpoint's
+    """Per-feature activation scale for --mode add and clamp_floor, from the checkpoint's
     feature_stats (computed over the whole outer SAE Training split).
 
     Returns (reference latent values, residual L2 norm moved per unit strength for each
@@ -67,7 +67,7 @@ def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
 
 
 def clamp_floor(sae, checkpoint, feature_ids, strength, statistic="max", clamp_value=None):
-    """Latent floor c for clamp_positive (z' = max(z, c)) and its record for the manifest.
+    """Latent floor c for clamp_floor (z' = max(z, c)) and its record for the manifest.
 
     Default: c_i = strength * feature_stats[statistic]_i, so strength k means "at least k x max".
     `clamp_value` instead gives one absolute floor for every feature; then strength must be 0.
@@ -79,7 +79,7 @@ def clamp_floor(sae, checkpoint, feature_ids, strength, statistic="max", clamp_v
             raise ValueError("--clamp-value must be finite")
         return float(clamp_value), {"clamp_value_source": "absolute", "clamp_latent_value": [float(clamp_value)] * len(feature_ids)}
     if not math.isfinite(strength) or strength < 0:
-        raise ValueError("clamp_positive strength must be a finite multiple >= 0 of the reference")
+        raise ValueError("clamp_floor strength must be a finite multiple >= 0 of the reference")
     ref, _ = additive_reference(sae, checkpoint, feature_ids, statistic)
     floor = strength * ref
     return floor, {"clamp_value_source": "strength_x_reference", "strength_reference": statistic,
@@ -127,6 +127,21 @@ def targets_from_frozen(frozen, outcome, requested=()):
                   if f.get("outcome") == outcome}
     return feats, {"frozen_outcome": outcome, "expected_direction": {str(f): directions.get(f) for f in feats},
                    "frozen_fingerprint": frozen.get("frozen_fingerprint")}
+
+
+def zero_strength_is_neutral_run(mode, strength, clamp_value=None):
+    """True if this run must reproduce the matched baseline exactly (checked row by row).
+
+    At strength 0, amplify/suppress/add leave the latents unchanged, and clamp_floor raises them to
+    max(z, 0 x reference) = z (SAE latents are >= 0). A clamp_floor run with an absolute
+    --clamp-value is not neutral. Feature and random-direction controls use the target's mode and
+    strength, so the same rule covers them.
+    """
+    if strength != 0:
+        return False
+    if mode == "clamp_floor":
+        return clamp_value is None
+    return mode in {"amplify", "suppress", "add"}
 
 
 def resolve_direction_control(target_mode, control_index, target_feats):
@@ -217,19 +232,19 @@ def main():
     p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
-    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature",
+    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_floor",
                                        "reconstruction_only", "add"], required=True,
                    help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
     p.add_argument("--strength", type=float, default=0.0,
-                   help="amplify/suppress: multiplicative factor; add/clamp_positive: multiple k of --strength-reference")
+                   help="amplify/suppress: multiplicative factor; add/clamp_floor: multiple k of --strength-reference")
     p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default="max",
-                   help="add/clamp_positive: per-feature activation scale from the checkpoint's feature_stats")
+                   help="add/clamp_floor: per-feature activation scale from the checkpoint's feature_stats")
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
     p.add_argument("--split", choices=STEERING_SPLITS, default=FINAL_SPLIT,
                    help="Feature Validation for selection-time checks; Final Steering Evaluation only for frozen settings")
     p.add_argument("--clamp-value", type=float,
-                   help="clamp_positive only: one absolute latent floor for all features, instead of --strength x reference")
+                   help="clamp_floor only: one absolute latent floor for all features, instead of --strength x reference")
     p.add_argument("--controls", type=Path, help="select_matched_controls.py output; run a matched feature control instead of the targets")
     p.add_argument("--control-index", type=int, help="which control set (0..n-1) to run with --controls")
     p.add_argument("--direction-control-index", type=int,
@@ -302,10 +317,10 @@ def main():
     center = norm.get("center"); scale = norm.get("scale")
     hook_kwargs = {"normalization_center": center, "normalization_scale": scale}
     strength_units = {}
-    if a.mode == "clamp_positive":
+    if a.mode == "clamp_floor":
         hook_kwargs["clamp_value"], strength_units = clamp_floor(sae, ckpt, feats, a.strength, a.strength_reference, a.clamp_value)
     elif a.clamp_value is not None:
-        raise ValueError("--clamp-value is only used with --mode clamp_positive")
+        raise ValueError("--clamp-value is only used with --mode clamp_floor")
     if a.mode == "add":
         ref, residual_per_unit = additive_reference(sae, ckpt, feats, a.strength_reference)
         hook_kwargs["add_reference"] = ref
@@ -357,6 +372,7 @@ def main():
     baseline_manifest, baseline_manifest_path = validate_baseline_manifest(
         a.baseline, contexts_fingerprint, expected_baseline_settings)
 
+    zero_strength_is_neutral = zero_strength_is_neutral_run(a.mode, a.strength, a.clamp_value)
     fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl", "run_role", "residual_delta_l2"]
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
                 "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
@@ -423,9 +439,7 @@ def main():
                 b = baselines[key]
                 base_p = float(b["arm_a_branch_probability_restricted"])
                 p_a = float(score["branch_probability_a"])
-                neutral_zero_strength_modes = {"amplify", "suppress", "add", "matched_random_feature"}
-                if (a.mode in neutral_zero_strength_modes and a.strength == 0
-                        and abs(p_a - base_p) > 1e-5):
+                if zero_strength_is_neutral and abs(p_a - base_p) > 1e-5:
                     raise RuntimeError(f"Zero-strength steering diverged from matched baseline by {abs(p_a-base_p):.3g}")
                 label_a, label_b = r["arm_a_original_label"], r["arm_b_original_label"]
                 human = r["target_human_choice"]

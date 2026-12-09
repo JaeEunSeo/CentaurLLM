@@ -88,7 +88,7 @@ class SelectionTests(unittest.TestCase):
     def test_rejects_final_split_and_mixed_runs(self):
         b=base_rows()
         with self.assertRaisesRegex(ValueError,'never chosen on Final'):self.mod.select_strength(b,[self.run_(b,1,split='Final Steering Evaluation')],'directed',1)
-        with self.assertRaisesRegex(ValueError,'one mode'):self.mod.select_strength(b,[self.run_(b,1),self.run_(b,2,mode='clamp_positive')],'directed',1)
+        with self.assertRaisesRegex(ValueError,'one mode'):self.mod.select_strength(b,[self.run_(b,1),self.run_(b,2,mode='clamp_floor')],'directed',1)
         with self.assertRaisesRegex(ValueError,'Two target'):self.mod.select_strength(b,[self.run_(b,1),self.run_(b,1)],'directed',1)
     def test_expected_direction_from_frozen(self):
         fz={'features':[{'feature_id':7,'outcome':'directed','expected_direction':-1},{'feature_id':8,'outcome':'directed','expected_direction':1}]}

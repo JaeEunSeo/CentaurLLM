@@ -101,22 +101,22 @@ class AdditiveSteeringTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,r'Features \[3\]'):self.runner.additive_reference(self.sae,ckpt,[1,3],'max')
         with self.assertRaisesRegex(ValueError,'no feature_stats'):self.runner.additive_reference(self.sae,{},[1],'max')
 
-    def test_clamp_positive_floor_is_per_feature_and_only_raises(self):
+    def test_clamp_floor_floor_is_per_feature_and_only_raises(self):
         with torch.no_grad():z=self.sae.encode((self.x-self.center)/self.scale)
         on=int(z.gt(0).sum(0).argmax())                     # feature active in some rows
         hi=float(z[:,on].max())
         floor=torch.tensor([3.0,hi/2])                       # off feature raised to 3; on feature raised only where below hi/2
-        out=self.intervene(self.sae,self.x,[self.off,on],'clamp_positive',clamp_value=floor,
+        out=self.intervene(self.sae,self.x,[self.off,on],'clamp_floor',clamp_value=floor,
             normalization_center=self.center,normalization_scale=self.scale)
         znew=z.clone();znew[:,self.off]=3.0;znew[:,on]=torch.maximum(z[:,on],torch.tensor(hi/2))
         expect=self.x+self.scale*(self.sae.decode(znew)-self.sae.decode(z)).detach()
         self.assertTrue(torch.allclose(out,expect,atol=1e-5))
         row=int(z[:,on].argmax())                            # row already above the floor: that feature is untouched
         self.assertAlmostEqual(float(znew[row,on]),hi,places=6)
-        same=self.intervene(self.sae,self.x,[self.off],'clamp_positive',clamp_value=0.0,normalization_center=self.center,normalization_scale=self.scale)
+        same=self.intervene(self.sae,self.x,[self.off],'clamp_floor',clamp_value=0.0,normalization_center=self.center,normalization_scale=self.scale)
         self.assertTrue(torch.allclose(same,self.x,atol=1e-6))   # k = 0 floor is a no-op
         for c,msg in ((None,'requires clamp_value'),([1.0,2.0,3.0],'one value per target'),([float('inf'),1.0],'finite')):
-            with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off,on],'clamp_positive',clamp_value=c)
+            with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off,on],'clamp_floor',clamp_value=c)
 
     def test_clamp_floor_is_strength_times_reference_or_absolute(self):
         stats={'max':torch.full((24,),2.0),'p99':torch.full((24,),1.5)};stats['max'][3]=0.0
@@ -171,6 +171,19 @@ class AdditiveSteeringTests(unittest.TestCase):
             out=m.model.layers[0](h)
         self.assertAlmostEqual(hook.last_delta_l2,float((out[0,-1]-h[0,-1]).norm()),places=4)
         self.assertGreater(hook.last_delta_l2,0)
+
+    def test_zero_strength_neutral_modes(self):
+        f=self.runner.zero_strength_is_neutral_run
+        for mode in ('amplify','suppress','add','clamp_floor'):self.assertTrue(f(mode,0.0),mode)
+        self.assertFalse(f('clamp_floor',0.0,clamp_value=2.0))      # absolute floor moves latents
+        self.assertFalse(f('add',1.0));self.assertFalse(f('ablate',0.0));self.assertFalse(f('reconstruction_only',0.0))
+        self.assertFalse(f('matched_random_feature',0.0))
+
+    def test_removed_and_renamed_modes_fail_loudly(self):
+        # matched_random_feature/random_feature were unmatched single-feature controls; clamp_positive is now clamp_floor.
+        for mode in ('matched_random_feature','random_feature','clamp_positive'):
+            with self.assertRaisesRegex(ValueError,'Unknown intervention mode'):
+                self.intervene(self.sae,self.x,[self.off],mode,1.0,clamp_value=1.0,normalization_center=self.center,normalization_scale=self.scale)
 
     def test_intervention_step_must_be_branch_step_for_opening_delimiter(self):
         self.runner.check_intervention_step('opening_delimiter',1)
