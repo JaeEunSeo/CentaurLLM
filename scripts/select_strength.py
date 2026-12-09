@@ -14,8 +14,7 @@ Exploration effect = change at horizon 6 minus change at horizon 1 (C-06), signe
 positive is the hypothesised direction.
 """
 from __future__ import annotations
-import argparse, csv, json, sys
-from collections import defaultdict
+import argparse, json, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,22 +22,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from centaur_pipeline.behavior import (OUTCOME_SPECS, control_rank_test, horizon_contrast,
                                        paired_outcome_deltas, signed_effect, vocabulary_mass_ratio)
 from centaur_pipeline.provenance import file_sha256, fingerprint
+from centaur_pipeline.steering_runs import group_runs, load_run, read_csv
 
 VALIDATION_SPLIT = "Feature Validation"
 N_CONTROLS = 19
-
-
-def read_csv(path):
-    with Path(path).open(encoding="utf-8", newline="") as f:
-        return [r for r in csv.DictReader(f) if r.get("inference_status", "ok") == "ok"]
-
-
-def load_run(path):
-    path = Path(path)
-    manifest_path = path.with_suffix(path.suffix + ".run.json")
-    if not manifest_path.is_file():
-        raise ValueError(f"Steering result has no run manifest: {manifest_path}")
-    return {"path": str(path), "manifest": json.loads(manifest_path.read_text(encoding="utf-8")), "rows": read_csv(path)}
 
 
 def expected_direction_from_frozen(frozen, outcome, targets):
@@ -55,31 +42,12 @@ def expected_direction_from_frozen(frozen, outcome, targets):
 def select_strength(baseline_rows, runs, outcome, expected_direction, min_mass_ratio=0.90, n_controls=N_CONTROLS):
     if outcome not in OUTCOME_SPECS:
         raise ValueError(f"outcome must be one of {sorted(OUTCOME_SPECS)}")
-    targets, modes = set(), set()
-    by_k = defaultdict(lambda: {"target": None, "feature_control": {}, "direction_control": {}})
-    for run in runs:
-        m = run["manifest"]
-        if m.get("split") != VALIDATION_SPLIT:
-            raise ValueError(f"{run['path']} is not a {VALIDATION_SPLIT} run; strength is never chosen on Final")
-        role = m.get("run_role", "target")
-        tset = tuple(m["features"]) if role == "target" else tuple(m.get("control_targets") or ())
-        targets.add(tset); modes.add(m["mode"])
-        slot = by_k[float(m["strength"])]
-        if role == "target":
-            if slot["target"] is not None:
-                raise ValueError(f"Two target runs at strength {m['strength']}")
-            slot["target"] = run
-        elif role in ("feature_control", "direction_control"):
-            idx = int(m["control_index"])
-            if idx in slot[role]:
-                raise ValueError(f"Duplicate {role} {idx} at strength {m['strength']}")
-            slot[role][idx] = run
-        else:
-            raise ValueError(f"Unexpected run_role {role!r} in {run['path']}")
-    if len(targets) != 1 or len(modes) != 1:
-        raise ValueError(f"All runs must share one target set and one mode; got targets {targets}, modes {modes}")
-    mode = modes.pop()
-    target_ids = list(targets.pop())
+    try:
+        by_k, mode, target_ids = group_runs(runs, VALIDATION_SPLIT)
+    except ValueError as exc:
+        if "is not a" in str(exc):
+            raise ValueError(f"{exc}; strength is never chosen on Final") from None
+        raise
 
     def effect(run):
         deltas = paired_outcome_deltas(baseline_rows, run["rows"], outcome)
