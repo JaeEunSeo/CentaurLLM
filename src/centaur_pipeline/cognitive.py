@@ -2,7 +2,10 @@
 
 Wilson et al. (2014) specify Q_i = R_i + alpha I_i + B s_i and logistic choice
 noise. Here Δinformation is coded +1 for the more informative arm and -1 for
-the less informative arm (0 for equal information); Δside is ±1. We expose
+the less informative arm (0 for equal information). Transcripts have no spatial
+side, so the project codes the bias covariate s = +1 for every row: B is then a
+bias toward arm A, the label named first in the instructions (first-presented-label
+bias), not a left/right side bias. We expose
 sigma as the logistic scale / choice temperature. This parameterization follows
 the paper's stated model terms; the optimizer and expected-likelihood extension
 are project implementations, not claimed to be the authors' analysis code.

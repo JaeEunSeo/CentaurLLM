@@ -669,9 +669,25 @@ class WilsonFitValidationTests(unittest.TestCase):
         self.assertIsNone(by_cond['[2,2]']['fit']['alpha_information_bonus'])
         # True bonus is +3 toward the arm with fewer samples; guards the n_A-n_B sign conversion.
         self.assertGreater(by_cond['[1,3]']['fit']['alpha_information_bonus'],0)
-        self.assertFalse(data['side_difference_present']);self.assertIsNone(by_cond['[1,3]']['fit']['side_bias'])
+        # Default B = bias toward arm A (first-named label); no bias was simulated.
+        self.assertEqual(data['bias_term'],'first_label');self.assertLess(abs(by_cond['[1,3]']['fit']['side_bias']),1.5)
         res,data=self.run_fit_script(self.synthetic_rows(),'--target','expected')
         self.assertEqual(res.returncode,0,res.stderr)
+        res,data=self.run_fit_script(self.synthetic_rows(),'--bias-term','none')
+        self.assertIsNone(data['fits'][0]['fit']['side_bias']);self.assertIn('not fitted',data['fits'][0]['notes'][-1])
+        res,data=self.run_fit_script(self.synthetic_rows(),'--bias-term','side_column')
+        self.assertFalse(data['side_difference_present']);self.assertIsNone(data['fits'][0]['fit']['side_bias'])
+    def test_first_label_bias_is_recovered(self):
+        rng=np.random.default_rng(5);rows=[]
+        for i in range(1500):
+            dr=float(rng.choice([-8,-4,4,8]));di=float(rng.choice([-2,2]))
+            p=1/(1+math.exp(-(dr-3*(di/2)+4)/5))          # +4 points toward arm A
+            rows.append({'unique_prompt_id':f'p{i}','participant_group_id':'g1','horizon':'6','information_condition':'[1,3]',
+                         'reward_mean_difference':str(dr),'information_difference':str(di),'target_human_choice':'A' if rng.random()<p else 'B',
+                         'arm_a_original_label':'A','arm_b_original_label':'B'})
+        res,data=self.run_fit_script(rows)
+        self.assertEqual(res.returncode,0,res.stderr)
+        self.assertTrue(2<data['fits'][0]['fit']['side_bias']<6)
     def test_fit_script_rejects_missing_columns_and_values(self):
         rows=self.synthetic_rows()
         res,data=self.run_fit_script([{k:v for k,v in r.items() if k!='reward_mean_difference'} for r in rows])
