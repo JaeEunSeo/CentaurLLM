@@ -2,8 +2,15 @@
 from __future__ import annotations
 import torch
 
+def random_unit_direction(dim, seed):
+    """Seeded unit vector in residual space (float64 on CPU, so it is identical on any device)."""
+    gen=torch.Generator().manual_seed(int(seed))
+    v=torch.randn(int(dim),generator=gen,dtype=torch.float64)
+    return v/v.norm()
+
 def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_value=None, replacement=None,
-                     normalization_center=None, normalization_scale=None, seed=42, add_reference=None):
+                     normalization_center=None, normalization_scale=None, seed=42, add_reference=None,
+                     target_mode=None, direction_seed=None):
     """Modify chosen SAE latents and add decoder delta to original activation.
 
     Reconstruction error is preserved by h' = h + D(z' - z), after converting
@@ -16,6 +23,10 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     off. clamp_positive sets z'_i = max(z_i, c_i): `clamp_value` is one value for
     all target features or one per feature (e.g. strength * max from feature_stats).
 
+    `random_direction` is the same-size control for a target intervention: it computes
+    the target's residual change with `target_mode` (and the other arguments), then
+    replaces it, row by row, with a seeded random unit direction of the same L2 norm.
+
     The SAE math runs in the SAE's own dtype/device (float32 checkpoints) and
     the result is cast back to the activation's dtype (e.g. bf16 Minitaur
     hidden states), so mixed-precision models do not hit a dtype mismatch.
@@ -23,6 +34,16 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     if mode in {"none","zero_strength"}:
         if strength!=0:raise ValueError("none/zero_strength control requires strength=0")
         return x
+    if mode=="random_direction":
+        if target_mode in {None,"random_direction","reconstruction_only","none","zero_strength"}:
+            raise ValueError("random_direction needs the target's intervention mode as target_mode")
+        if direction_seed is None:raise ValueError("random_direction requires direction_seed")
+        target=intervene_latent(sae,x,feature_ids,target_mode,strength,clamp_value,replacement,
+                                normalization_center,normalization_scale,seed,add_reference)
+        flat=x.reshape(-1,x.shape[-1]).double()
+        norms=(target.reshape(-1,x.shape[-1]).double()-flat).norm(dim=-1,keepdim=True)
+        u=random_unit_direction(x.shape[-1],direction_seed).to(flat.device)
+        return (flat+norms*u).reshape(x.shape).to(dtype=x.dtype)
     orig_shape=x.shape;orig_dtype=x.dtype
     param=next(sae.parameters());h=x.reshape(-1,x.shape[-1]).to(device=param.device,dtype=param.dtype)
     center=torch.zeros(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_center is None else normalization_center.to(h)
@@ -83,6 +104,7 @@ class SAESteeringHook:
         self.model=model;self.layer_index=layer_index;self.sae=sae;self.feature_ids=feature_ids
         self.mode=mode;self.strength=strength;self.token_index=token_index;self.apply_on_call=apply_on_call
         self.calls=0;self.applied=False;self.applied_calls=[];self.kwargs=kwargs;self.handle=None
+        self.last_delta_l2=None   # mean L2 norm of the residual change at the intervened position
     def __enter__(self):
         blocks=getattr(getattr(self.model,"model",None),"layers",None)
         if blocks is None:raise TypeError("Model must expose model.model.layers")
@@ -95,6 +117,7 @@ class SAESteeringHook:
             if not 0<=idx<hidden.shape[1]:raise IndexError("token_index out of range for this forward pass")
             changed=hidden.clone();changed[:,idx,:]=intervene_latent(self.sae,hidden[:,idx,:],self.feature_ids,
                 self.mode,self.strength,**self.kwargs)
+            self.last_delta_l2=float((changed[:,idx,:].float()-hidden[:,idx,:].float()).norm(dim=-1).mean())
             self.applied=True;self.applied_calls.append(call)
             return (changed,*output[1:]) if isinstance(output,tuple) else changed
         self.handle=blocks[self.layer_index].register_forward_hook(hook);return self

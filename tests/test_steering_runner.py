@@ -130,6 +130,48 @@ class AdditiveSteeringTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'>= 0'):self.runner.clamp_floor(self.sae,ckpt,[1],-1.0,'max')
         with self.assertRaisesRegex(ValueError,r'Features \[3\]'):self.runner.clamp_floor(self.sae,ckpt,[3],1.0,'max')
 
+    def test_random_direction_matches_target_norm_per_row_with_fixed_direction(self):
+        kw=dict(add_reference=[2.0],normalization_center=self.center,normalization_scale=self.scale)
+        with torch.no_grad():z=self.sae.encode((self.x-self.center)/self.scale)
+        on=int(z.gt(0).sum(0).argmax())
+        for mode,extra in (('add',kw),('ablate',dict(normalization_center=self.center,normalization_scale=self.scale))):
+            feat=[self.off] if mode=='add' else [on]
+            target=self.intervene(self.sae,self.x,feat,mode,1.5,**extra)
+            ctrl=self.intervene(self.sae,self.x,feat,'random_direction',1.5,target_mode=mode,direction_seed=10003,**extra)
+            want=(target-self.x).norm(dim=-1);got=(ctrl-self.x).norm(dim=-1)
+            self.assertTrue(torch.allclose(got,want,atol=1e-4),mode)
+            moved=(ctrl-self.x)[want>0]
+            if len(moved):
+                u=moved/moved.norm(dim=-1,keepdim=True)
+                self.assertTrue(torch.allclose(u,u[0].expand_as(u),atol=1e-4))          # one direction for all rows
+                d=(target-self.x)[want>0][0];self.assertLess(abs(float(torch.dot(u[0],d/d.norm()))),.9)  # not the target direction
+        a=self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)
+        b=self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode='add',direction_seed=10001,**kw)
+        self.assertFalse(torch.allclose(a,b));self.assertTrue(torch.equal(a,self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)))
+        bf=self.intervene(self.sae,self.x.to(torch.bfloat16),[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)
+        self.assertEqual(bf.dtype,torch.bfloat16)
+        for tm,ds,msg in ((None,1,'target_mode'),('random_direction',1,'target_mode'),('add',None,'direction_seed')):
+            with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode=tm,direction_seed=ds,**kw)
+
+    def test_direction_control_settings_and_hook_records_delta_norm(self):
+        extra,info=self.runner.resolve_direction_control('add',4,[7])
+        self.assertEqual(extra,{'target_mode':'add','direction_seed':10004})
+        self.assertEqual((info['run_role'],info['control_index'],info['control_targets']),('direction_control',4,[7]))
+        with self.assertRaisesRegex(ValueError,'in \\[0, 18\\]'):self.runner.resolve_direction_control('add',19,[7])
+        with self.assertRaisesRegex(ValueError,'no target change'):self.runner.resolve_direction_control('reconstruction_only',0,[])
+        from centaur_pipeline.steering import SAESteeringHook
+        class Block(torch.nn.Module):
+            def forward(self,h):return h
+        class Inner(torch.nn.Module):
+            def __init__(s):super().__init__();s.layers=torch.nn.ModuleList([Block()])
+        class Model(torch.nn.Module):
+            def __init__(s):super().__init__();s.model=Inner()
+        m=Model();h=self.x.reshape(1,6,12)
+        with SAESteeringHook(m,0,self.sae,[self.off],'add',1.0,add_reference=[2.0],normalization_center=self.center,normalization_scale=self.scale) as hook:
+            out=m.model.layers[0](h)
+        self.assertAlmostEqual(hook.last_delta_l2,float((out[0,-1]-h[0,-1]).norm()),places=4)
+        self.assertGreater(hook.last_delta_l2,0)
+
     def test_intervention_step_must_be_branch_step_for_opening_delimiter(self):
         self.runner.check_intervention_step('opening_delimiter',1)
         self.runner.check_intervention_step('prompt_last',3)

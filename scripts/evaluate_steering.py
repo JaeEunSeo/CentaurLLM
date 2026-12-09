@@ -25,6 +25,9 @@ from result_storage import RESULT_FIELDS, ResultSink
 
 
 FINAL_SPLIT = "Final Steering Evaluation"
+# Random-direction control j uses seed DIRECTION_SEED_BASE + j (fixed, recorded in the manifest).
+DIRECTION_SEED_BASE = 10_000
+N_DIRECTION_CONTROLS = 19
 # Feature Validation is allowed for selection-time measurements (e.g. SAE splice-in
 # KL/CE, strength choice) so they never touch the final held-out split.
 STEERING_SPLITS = (FINAL_SPLIT, "Feature Validation")
@@ -101,6 +104,18 @@ def resolve_control_run(controls, target_feats, control_index, checkpoint_sha256
         raise ValueError("Control set must have one non-target feature per target")
     return feats, {"run_role": "feature_control", "control_index": control_index,
                    "control_targets": list(target_feats), "controls_fingerprint": controls.get("controls_fingerprint")}
+
+
+def resolve_direction_control(target_mode, control_index, target_feats):
+    """Hook settings for random-direction control `control_index` of a target run (C-03)."""
+    if target_mode == "reconstruction_only":
+        raise ValueError("reconstruction_only has no target change to match")
+    if not 0 <= control_index < N_DIRECTION_CONTROLS:
+        raise ValueError(f"--direction-control-index must be in [0, {N_DIRECTION_CONTROLS - 1}]")
+    seed = DIRECTION_SEED_BASE + control_index
+    return ({"target_mode": target_mode, "direction_seed": seed},
+            {"run_role": "direction_control", "control_index": control_index, "control_targets": list(target_feats),
+             "direction_seed": seed, "direction_rule": "seeded unit direction, per-row L2 norm equal to the target change"})
 
 
 def check_intervention_step(token_position, branch_index):
@@ -191,6 +206,8 @@ def main():
                    help="clamp_positive only: one absolute latent floor for all features, instead of --strength x reference")
     p.add_argument("--controls", type=Path, help="select_matched_controls.py output; run a matched feature control instead of the targets")
     p.add_argument("--control-index", type=int, help="which control set (0..n-1) to run with --controls")
+    p.add_argument("--direction-control-index", type=int,
+                   help="run random-direction control j (0..18): same per-row residual change size as the target run")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     p.add_argument("--model-sharding", choices=["single", "two-gpu"], default="single")
@@ -218,6 +235,8 @@ def main():
         raise ValueError("--features must contain unique integer IDs")
     if (a.controls is None) != (a.control_index is None):
         raise ValueError("--controls and --control-index must be given together")
+    if a.controls is not None and a.direction_control_index is not None:
+        raise ValueError("Use either --controls (feature control) or --direction-control-index, not both")
     if a.controls is not None and a.mode == "reconstruction_only":
         raise ValueError("reconstruction_only has no target features to control for")
 
@@ -260,6 +279,10 @@ def main():
         strength_units = {"strength_reference": a.strength_reference,
                           "latent_delta": [a.strength * v for v in ref.tolist()],
                           "residual_delta_l2": [abs(a.strength) * v for v in residual_per_unit.tolist()]}
+    hook_mode = a.mode
+    if a.direction_control_index is not None:
+        extra, role_info = resolve_direction_control(a.mode, a.direction_control_index, feats)
+        hook_kwargs.update(extra); hook_mode = "random_direction"
     model, tokenizer = _load_model(a.model_id, a.revision, a.device,
         torch.bfloat16 if a.dtype == "bfloat16" else torch.float16, a.local_files_only, "sdpa",
         model_sharding=a.model_sharding)
@@ -300,7 +323,7 @@ def main():
     baseline_manifest, baseline_manifest_path = validate_baseline_manifest(
         a.baseline, contexts_fingerprint, expected_baseline_settings)
 
-    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl"]
+    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl", "run_role", "residual_delta_l2"]
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
                 "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
                 "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
@@ -350,7 +373,7 @@ def main():
                     if a.prefill_mode == "chunked" else 1)
                 expected_hook_call = (prefill_calls - 1 if a.token_position == "prompt_last"
                     else prefill_calls + branch_index - 1)
-                with SAESteeringHook(model, a.layer, sae, feats, a.mode, a.strength, token_index=-1,
+                with SAESteeringHook(model, a.layer, sae, feats, hook_mode, a.strength, token_index=-1,
                                      apply_on_call=expected_hook_call, **hook_kwargs) as steering_hook:
                     score = score_choice_pair(model, tokenizer, r[variant_column],
                         r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"],
@@ -399,7 +422,8 @@ def main():
                     "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),
                     "sae_checkpoint_sha256": ckpt_sha256,
                     "paired_baseline_probability": base_p, "probability_delta": p_a-base_p,
-                    "paired_branch_kl": paired_branch_kl(base_p, p_a)})
+                    "paired_branch_kl": paired_branch_kl(base_p, p_a),
+                    "run_role": role_info["run_role"], "residual_delta_l2": steering_hook.last_delta_l2})
                 sink.write(row)
             except Exception as exc:
                 err = a.output.with_name(a.output.stem + "_failed.jsonl")
