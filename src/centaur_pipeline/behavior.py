@@ -73,3 +73,88 @@ def summarize_paired_rows(rows, probability_column="arm_a_branch_probability_res
               "intervention_arm_a_probability_mean":float(np.mean(ip)),"arm_a_probability_delta_mean":float(np.mean(np.asarray(ip)-np.asarray(ba)))}
     out["lower_observed_mean_probability_proxy_note"]="A behavioral proxy only; it is not a definitive random-exploration label."
     return out
+
+# ---- Exploration effect of a steering run (C-06) and the matched-control rank test (C-03) ----
+# directed: Unequal Information ([1,3]) rows, probability of the less-seen arm
+# random:   Equal Information ([2,2]) rows, probability of the lower observed-mean arm
+# The exploration signal is the horizon contrast: change at horizon 6 minus change at horizon 1.
+OUTCOME_SPECS={
+    "directed":{"condition":"Unequal Information","probability":"more_informative_arm_branch_probability"},
+    "random":{"condition":"Equal Information","probability":"lower_observed_mean_arm_branch_probability"},
+}
+# Sign of the intended latent change: raising a feature vs. lowering it.
+INTERVENTION_SIGN={"add":1,"clamp_positive":1,"amplify":1,"ablate":-1,"suppress_to_zero":-1,"suppress":-1}
+
+def _float(value):
+    try:v=float(value)
+    except (TypeError,ValueError):return None
+    return v if np.isfinite(v) else None
+
+def paired_outcome_deltas(baseline_rows, steered_rows, outcome):
+    """Per-context change (steered - baseline) in the outcome probability, joined by unique_prompt_id.
+
+    Returns a list of (participant_group_id, horizon, delta) for rows of the outcome's
+    information condition. Every steered row must have a baseline row.
+    """
+    spec=OUTCOME_SPECS[outcome];col=spec["probability"]
+    base={r["unique_prompt_id"]:r for r in baseline_rows}
+    out=[]
+    for s in steered_rows:
+        if s.get("information_condition")!=spec["condition"]:continue
+        b=base.get(s["unique_prompt_id"])
+        if b is None:raise ValueError(f"Steered row has no baseline row: {s['unique_prompt_id']}")
+        if b.get("information_condition")!=s.get("information_condition") or str(b.get("horizon"))!=str(s.get("horizon")):
+            raise ValueError(f"Baseline/steered metadata mismatch for {s['unique_prompt_id']}")
+        pb,ps=_float(b.get(col)),_float(s.get(col))
+        if pb is None or ps is None:raise ValueError(f"Missing {col} for {s['unique_prompt_id']}")
+        out.append((str(s.get("participant_group_id")),str(int(float(s["horizon"]))),ps-pb))
+    return out
+
+def horizon_contrast(deltas, horizons=("1","6")):
+    """Mean change at horizon 6, at horizon 1, and their difference (the exploration effect)."""
+    h1,h6=horizons
+    d1=[d for _,h,d in deltas if h==h1];d6=[d for _,h,d in deltas if h==h6]
+    if not d1 or not d6:raise ValueError("Need rows at both horizons")
+    return {"delta_h1":float(np.mean(d1)),"delta_h6":float(np.mean(d6)),"effect":float(np.mean(d6)-np.mean(d1)),
+            "n_h1":len(d1),"n_h6":len(d6),"n_participant_groups":len({g for g,_,_ in deltas})}
+
+def bootstrap_horizon_contrast(deltas, n_boot=2000, seed=42, alpha=.05, horizons=("1","6")):
+    """Participant-cluster bootstrap CI of the horizon-6 minus horizon-1 change (same groups at both horizons)."""
+    point=horizon_contrast(deltas,horizons)
+    groups=sorted({g for g,_,_ in deltas})
+    by={g:([d for gg,h,d in deltas if gg==g and h==horizons[0]],[d for gg,h,d in deltas if gg==g and h==horizons[1]]) for g in groups}
+    rng=np.random.default_rng(seed);vals=[]
+    for _ in range(n_boot):
+        pick=rng.choice(len(groups),size=len(groups),replace=True)
+        d1=[x for k in pick for x in by[groups[k]][0]];d6=[x for k in pick for x in by[groups[k]][1]]
+        if d1 and d6:vals.append(np.mean(d6)-np.mean(d1))
+    lo,hi=(float(np.quantile(vals,alpha/2)),float(np.quantile(vals,1-alpha/2))) if vals else (None,None)
+    return {**point,"ci_low":lo,"ci_high":hi,"n_boot":n_boot,"seed":seed}
+
+def signed_effect(effect, expected_direction, mode):
+    """Effect in the hypothesised direction: positive means the run moved behaviour the expected way.
+
+    expected_direction is the sign of the feature's horizon-6 correlation with the outcome
+    (C's frozen file); raising a positively related feature should raise the outcome.
+    """
+    if expected_direction not in (1,-1):raise ValueError("expected_direction must be +1 or -1")
+    if mode not in INTERVENTION_SIGN:raise ValueError(f"No intended direction for mode {mode!r}")
+    return float(effect)*expected_direction*INTERVENTION_SIGN[mode]
+
+def control_rank_test(target, controls):
+    """One-sided rank test: p = (1 + #controls >= target) / (n + 1). With 19 controls, beating all gives 0.05."""
+    controls=[float(c) for c in controls]
+    if not controls:raise ValueError("Need at least one control")
+    ge=sum(c>=target for c in controls)
+    return {"target":float(target),"n_controls":len(controls),"n_controls_at_or_above":ge,
+            "p_value":(1+ge)/(len(controls)+1),"beats_all":ge==0,"control_max":max(controls)}
+
+def vocabulary_mass_ratio(baseline_rows, steered_rows):
+    """Choice-token probability mass kept after steering: mean(steered mass) / mean(baseline mass) on the same contexts."""
+    base={r["unique_prompt_id"]:_float(r.get("choice_branch_vocabulary_mass")) for r in baseline_rows}
+    pairs=[(base.get(s["unique_prompt_id"]),_float(s.get("choice_branch_vocabulary_mass"))) for s in steered_rows]
+    pairs=[(b,s) for b,s in pairs if b is not None and s is not None]
+    if not pairs:raise ValueError("No rows with choice_branch_vocabulary_mass in both runs")
+    b=np.array([p[0] for p in pairs]);s=np.array([p[1] for p in pairs])
+    per_row=s/np.maximum(b,1e-12)
+    return {"ratio":float(s.mean()/b.mean()),"per_row_p05":float(np.quantile(per_row,.05)),"n":len(pairs)}
