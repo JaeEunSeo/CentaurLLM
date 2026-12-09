@@ -28,3 +28,10 @@ PYTHONPATH=artifacts/minitaur_baseline python -m unittest test_choice_probabilit
 ```
 
 To retry the data-backed tests, first hydrate/re-download the three Step 5 files locally (`horizon_trials.parquet`, `horizon_first_free_choices.csv`, `wilson_raw_transcripts.jsonl`) from the user's trusted Psych-201 cache or approved storage, then run `python -m unittest test_preprocess_horizon_task.py -v`. This session did not re-download participant data. GPU runs must separately record server-specific CUDA/PyTorch versions.
+
+## SAE connected-component split update (2026-12-08)
+
+- Implemented in `src/centaur_pipeline/data_split.py` and `scripts/split_sae_train_validation.py`. Component edges connect rows sharing `participant_group_id` or an exact SHA-256 prompt hash in any of the three prompt variants. Missing prompt hashes fail closed; `--legacy-participant-only` is an explicit opt-in that does not provide prompt-leakage protection.
+- Real CPU validation on `outputs/team_handoff_final/context_sae_training_filtered.csv`: 12,490 rows, 47 connected components (sizes min 106, median 297, p90 422.4, max 576); train 11,241 rows / 44 participant groups; validation 1,249 rows / 5 participant groups. Requested and realized validation fraction were both 0.1. Participant-group overlap, each of the three prompt-hash overlaps, missing assignments, and multiply assigned rows were all zero. Repeated execution at seed 42 produced identical indices. The outer SAE Training split membership was unchanged.
+- Added `tests/test_data_split.py`: 5 focused synthetic tests passed. Existing `tests/test_pipeline_synthetic.py`: 12 tests passed. `compileall` passed for the modified implementation, CLI, and new test file. The CLI was additionally exercised with synthetic activations and aligned prompt contexts.
+- Aggregate actual-data evidence is in the local-only `outputs/team_handoff_final/sae_internal_split_validation.json`. No prompt, row ID, activation extraction, SAE training, model download, or Minitaur inference was performed.
