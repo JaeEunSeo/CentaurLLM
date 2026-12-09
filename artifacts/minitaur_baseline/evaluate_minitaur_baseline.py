@@ -66,18 +66,62 @@ def _legacy_cache(past):
     raise RuntimeError(f"Unsupported mutable KV cache type: {type(past).__name__}")
 
 @torch.inference_mode()
-def _forward_last(model,input_ids,past_key_values=None):
-    """One causal step, materializing logits only for the final hidden position."""
-    out=model.model(input_ids=input_ids,past_key_values=past_key_values,use_cache=True,return_dict=True)
+def _forward_hidden_last(model,input_ids,past_key_values=None,attention_mask=None,position_ids=None):
+    """Run a causal block and retain only the last hidden vector plus its cache."""
+    kwargs={'input_ids':input_ids,'past_key_values':past_key_values,'use_cache':True,'return_dict':True}
+    if attention_mask is not None:kwargs['attention_mask']=attention_mask
+    if position_ids is not None:kwargs['position_ids']=position_ids
+    out=model.model(**kwargs)
     past=_legacy_cache(out.past_key_values)
     final_hidden=out.last_hidden_state[:,-1,:]
+    del out
+    return final_hidden,past
+
+@torch.inference_mode()
+def _forward_last(model,input_ids,past_key_values=None,attention_mask=None,position_ids=None):
+    """One causal step, materializing vocabulary logits only at the final position."""
+    final_hidden,past=_forward_hidden_last(model,input_ids,past_key_values,attention_mask,position_ids)
     logits=model.lm_head(final_hidden).squeeze(0).float()
-    del out,final_hidden
+    del final_hidden
     return logits,past
 
 @torch.inference_mode()
-def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_input_tokens):
-    """One shared prefill + shared candidate prefix + separate cached suffix scoring."""
+def _prefill_prompt(model,prefix,device,prefill_mode='full',prefill_chunk_size=512):
+    """Prefill a prompt; chunked mode limits transient hidden/attention memory.
+
+    Each chunk receives the complete all-ones key mask through its final absolute
+    position and explicit absolute position IDs. KV entries are retained across
+    chunks. Only the final chunk's last hidden vector is projected to vocabulary
+    logits; no chunk materializes a [chunk, vocab] logits tensor.
+    """
+    if prefill_mode=='full':
+        return _forward_last(model,prefix,None)
+    if prefill_mode!='chunked':raise ValueError("prefill_mode must be 'full' or 'chunked'")
+    if prefill_chunk_size<1:raise ValueError('prefill_chunk_size must be at least 1')
+    sequence_length=prefix.shape[1];past=None;logits=None
+    for start in range(0,sequence_length,prefill_chunk_size):
+        end=min(start+prefill_chunk_size,sequence_length)
+        chunk_ids=prefix[:,start:end]
+        positions=torch.arange(start,end,dtype=torch.long,device=device).unsqueeze(0)
+        # There is no padding in an individual context. The mask spans all keys
+        # seen so far, including the tokenizer-inserted BOS and prior chunks.
+        attention_mask=torch.ones((1,end),dtype=torch.long,device=device)
+        final_hidden,past=_forward_hidden_last(model,chunk_ids,past,attention_mask,positions)
+        if end==sequence_length:
+            logits=model.lm_head(final_hidden).squeeze(0).float()
+        del final_hidden,chunk_ids,positions,attention_mask
+    if logits is None:raise RuntimeError('Prompt prefill produced no logits')
+    return logits,past
+
+@torch.inference_mode()
+def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_input_tokens,
+                      prefill_mode='full',prefill_chunk_size=512):
+    """Shared prompt prefill + shared candidate prefix + separate cached suffixes.
+
+    ``full`` preserves the original one-call prefill. ``chunked`` uses the same
+    token sequence and untruncated KV cache while reducing prefill activation
+    peaks. The probability definitions and candidate scoring are unchanged.
+    """
     pids,ids_a=validate_candidate_boundary(tokenizer,prompt,candidate_a)
     pids_b,ids_b=validate_candidate_boundary(tokenizer,prompt,candidate_b)
     if pids!=pids_b: raise BoundaryMismatch('prefix token IDs differed across candidates')
@@ -85,7 +129,7 @@ def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_
     needed=len(pids)+max(len(ids_a),len(ids_b))
     if effective and needed>effective: raise ContextTooLong(f"context plus continuation {needed} exceeds model limit {effective}; no truncation applied")
     prefix=torch.tensor([pids],dtype=torch.long,device=device)
-    logits,past=_forward_last(model,prefix,None)
+    logits,past=_prefill_prompt(model,prefix,device,prefill_mode,prefill_chunk_size)
     k=first_divergence(ids_a,ids_b)
     if k>=len(ids_a) or k>=len(ids_b): raise ContextFailure('candidate strings have no distinct branch token')
     sequence_logprob_a=logits.new_zeros(()); sequence_logprob_b=logits.new_zeros(())
@@ -123,7 +167,8 @@ def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_
       'branch_probability_a':branch_prob_a,'branch_probability_b':branch_prob_b,'branch_vocabulary_mass':vocab_mass,
       'sequence_logprob_a':float(sequence_logprob_a.item()),'sequence_logprob_b':float(sequence_logprob_b.item()),
       'sequence_probability_a':seq_prob_a,'sequence_probability_b':seq_prob_b,
-      'boundary_status':'stable_exact_concatenation','max_input_tokens':effective}
+      'boundary_status':'stable_exact_concatenation','max_input_tokens':effective,
+      'prefill_mode':prefill_mode,'prefill_chunk_size':prefill_chunk_size if prefill_mode=='chunked' else None}
 
 def _load_model(model_id,revision,device,dtype,local_files_only,attn):
     try:
@@ -148,7 +193,12 @@ def main():
     ap.add_argument('--experiment',action='append',default=[],help='Experiment ID filter; may be repeated')
     ap.add_argument('--shard-index',type=int,default=0);ap.add_argument('--num-shards',type=int,default=1)
     ap.add_argument('--chunk-size',type=int,default=16,help='Progress checkpoint/log interval; each result is already fsynced')
+    ap.add_argument('--prefill-mode',choices=['full','chunked'],default='full',
+      help='Prompt prefill implementation; full preserves the original path, chunked bounds transient prefill activations.')
+    ap.add_argument('--prefill-chunk-size',type=int,default=512,
+      help='Prompt tokens per chunk when --prefill-mode=chunked (default: 512).')
     a=ap.parse_args();device=a.device
+    if a.prefill_chunk_size<1:raise ValueError('--prefill-chunk-size must be at least 1')
     if a.num_shards<1 or not 0<=a.shard_index<a.num_shards:raise ValueError('Require 0 <= shard-index < num-shards')
     if device.startswith('cuda') and not torch.cuda.is_available():raise RuntimeError('CUDA requested but torch.cuda.is_available() is false; no model download attempted.')
     if device=='cuda' and not torch.cuda.is_bf16_supported() and a.dtype=='bfloat16':raise RuntimeError('CUDA device does not report BF16 support; explicitly choose --dtype float16 if approved for this run.')
@@ -173,6 +223,7 @@ def main():
     run_config={'model_id':a.model_id,'model_revision':a.revision,'dtype':a.dtype,'device':device,
       'attention_implementation':a.attn_implementation,'prompt_variants':variants,'split_filter':a.split,
       'experiment_filter':a.experiment,'limit':a.limit,'shard_index':a.shard_index,'num_shards':a.num_shards,
+      'prefill_mode':a.prefill_mode,'prefill_chunk_size':a.prefill_chunk_size if a.prefill_mode=='chunked' else None,
       'context_limit':getattr(model.config,'max_position_embeddings',None),'max_input_tokens_policy':'no_truncation_fail',
       'prompt_policy':'candidate boundary requires exact tokenize(prompt+continuation)==tokenize(prompt)+tokenize(continuation)'}
     base_split_pairs=[(rr['unique_prompt_id'],rr.get('split',''),rr.get('participant_group_id',''))
@@ -192,6 +243,7 @@ def main():
     metadata={'run_id':run_id,'model_id':a.model_id,'model_revision':a.revision,'dtype':a.dtype,'device':device,
       'attention_implementation':a.attn_implementation,'contexts_file':str(a.contexts),'requested_variants':variants,
       'planned_contexts':planned,'context_limit':getattr(model.config,'max_position_embeddings',None),
+      'prefill_mode':a.prefill_mode,'prefill_chunk_size':a.prefill_chunk_size if a.prefill_mode=='chunked' else None,
       'shard_index':a.shard_index,'num_shards':a.num_shards,'config_fingerprint':manifest['config_fingerprint'],
       'start_utc':datetime.now(timezone.utc).isoformat(),'resume_completed_rows':len(sink.completed),'status':'running'}
     metadata_path.write_text(json.dumps(metadata,indent=2)+'\n',encoding='utf-8')
@@ -204,7 +256,8 @@ def main():
                 started_context=time.time()
                 try:
                     if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
-                    scores=score_choice_pair(model,tok,r[VARIANTS[variant]],r['candidate_continuation_arm_a'],r['candidate_continuation_arm_b'],device,model.config.max_position_embeddings)
+                    scores=score_choice_pair(model,tok,r[VARIANTS[variant]],r['candidate_continuation_arm_a'],r['candidate_continuation_arm_b'],device,model.config.max_position_embeddings,
+                      prefill_mode=a.prefill_mode,prefill_chunk_size=a.prefill_chunk_size)
                     label_a=r['arm_a_original_label'];label_b=r['arm_b_original_label'];human=r['target_human_choice']
                     choose_a=scores['branch_probability_a']>=scores['branch_probability_b']
                     choose_seq_a=scores['sequence_probability_a']>=scores['sequence_probability_b']

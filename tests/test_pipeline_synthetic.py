@@ -47,16 +47,27 @@ class TinyModelIntegration(unittest.TestCase):
             def __init__(self,d):
                 super().__init__();self.proj=torch.nn.Linear(d,d,bias=False)
             def forward(self,x,past=None):
-                if past is None:past=torch.zeros((x.shape[0],1,x.shape[-1]),device=x.device,dtype=x.dtype)
-                sums=x.cumsum(dim=1)+past
+                if past is None:
+                    past_sum=torch.zeros((x.shape[0],1,x.shape[-1]),device=x.device,dtype=x.dtype);past_length=0
+                else:past_sum,past_length=past
+                sums=x.cumsum(dim=1)+past_sum
                 hidden=torch.tanh(self.proj(sums))
-                cache=past+x.sum(dim=1,keepdim=True)
+                cache=(past_sum+x.sum(dim=1,keepdim=True),past_length+x.shape[1])
                 return hidden,cache
         class Backbone(torch.nn.Module):
             def __init__(self,d):
-                super().__init__();self.embed=torch.nn.Embedding(130,d);self.layers=torch.nn.ModuleList([TinyBlock(d)])
-            def forward(self,input_ids,past_key_values=None,use_cache=True,return_dict=True):
-                x=self.embed(input_ids);new=[]
+                super().__init__();self.embed=torch.nn.Embedding(130,d);self.position_embed=torch.nn.Embedding(4096,d)
+                self.layers=torch.nn.ModuleList([TinyBlock(d)]);self.call_trace=[]
+            def forward(self,input_ids,past_key_values=None,use_cache=True,return_dict=True,
+                        attention_mask=None,position_ids=None):
+                past_length=0 if past_key_values is None else past_key_values[0][1]
+                if position_ids is None:
+                    position_ids=torch.arange(past_length,past_length+input_ids.shape[1],device=input_ids.device).unsqueeze(0)
+                self.call_trace.append({'input_ids':input_ids.detach().cpu().tolist(),
+                  'past_key_values_is_none':past_key_values is None,
+                  'attention_mask':None if attention_mask is None else attention_mask.detach().cpu().tolist(),
+                  'position_ids':position_ids.detach().cpu().tolist()})
+                x=self.embed(input_ids)+self.position_embed(position_ids);new=[]
                 for i,layer in enumerate(self.layers):
                     prior=None if past_key_values is None else past_key_values[i]
                     x,cache=layer(x,prior);new.append(cache)
@@ -94,6 +105,49 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertTrue(0<score['branch_probability_a']<1)
         self.assertTrue(0<score['branch_probability_b']<1)
         self.assertTrue(0<score['branch_vocabulary_mass']<=1)
+
+    def test_chunked_prefill_matches_full_scoring_and_preserves_cache_positions(self):
+        prompt='Psych task. You press';candidate_a=' <<A>>';candidate_b=' <<B>>'
+        full_model=self.make_lm();tok=self.make_tokenizer()
+        full=self.score(full_model,tok,prompt,candidate_a,candidate_b,'cpu',4096,prefill_mode='full')
+        prompt_ids=tok(prompt,add_special_tokens=True).input_ids
+        self.assertEqual(prompt_ids[0],1)  # BOS is included in the first prefill chunk.
+        for chunk_size in (1,7,len(prompt_ids)-1,len(prompt_ids),len(prompt_ids)+3):
+            model=self.make_lm();lm_head_shapes=[]
+            hook=model.lm_head.register_forward_hook(
+                lambda _module,inputs,_output:lm_head_shapes.append(tuple(inputs[0].shape)))
+            try:
+                chunked=self.score(model,tok,prompt,candidate_a,candidate_b,'cpu',4096,
+                  prefill_mode='chunked',prefill_chunk_size=chunk_size)
+            finally:hook.remove()
+
+            # Both candidates retain the same tokenizer IDs and branch point.
+            self.assertEqual(chunked['candidate_ids_a'],full['candidate_ids_a'])
+            self.assertEqual(chunked['candidate_ids_b'],full['candidate_ids_b'])
+            self.assertEqual(chunked['branch_index'],full['branch_index'])
+            for key in ('sequence_logprob_a','sequence_logprob_b','branch_probability_a',
+                        'branch_probability_b','branch_vocabulary_mass'):
+                self.assertAlmostEqual(chunked[key],full[key],delta=1e-5,msg=f'{key}, chunk_size={chunk_size}')
+            self.assertAlmostEqual(chunked['branch_probability_a']+chunked['branch_probability_b'],1.0,places=7)
+            self.assertTrue(0<chunked['branch_vocabulary_mass']<=1)
+
+            prefill_calls=math.ceil(len(prompt_ids)/chunk_size)
+            calls=model.model.call_trace
+            self.assertEqual(len(calls[:prefill_calls]),prefill_calls)
+            seen_ids=[];expected_start=0
+            for call in calls[:prefill_calls]:
+                ids=call['input_ids'][0];seen_ids.extend(ids)
+                expected_end=expected_start+len(ids)
+                self.assertEqual(call['position_ids'],[list(range(expected_start,expected_end))])
+                self.assertEqual(call['attention_mask'],[[1]*expected_end])
+                self.assertEqual(call['past_key_values_is_none'],expected_start==0)
+                expected_start=expected_end
+            self.assertEqual(seen_ids,prompt_ids)  # no missing, repeated, or reordered chunk tokens
+            self.assertTrue(all(not call['past_key_values_is_none'] for call in calls[prefill_calls:]))
+            # The LM head sees only a single final hidden vector, never every
+            # prefill token's vocabulary logits.
+            self.assertTrue(lm_head_shapes)
+            self.assertTrue(all(shape==(1,8) for shape in lm_head_shapes))
 
     def test_activation_position_and_hook_lifecycle(self):
         model=self.make_lm();tok=self.make_tokenizer();prompt='context You press'
