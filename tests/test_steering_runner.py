@@ -101,6 +101,35 @@ class AdditiveSteeringTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,r'Features \[3\]'):self.runner.additive_reference(self.sae,ckpt,[1,3],'max')
         with self.assertRaisesRegex(ValueError,'no feature_stats'):self.runner.additive_reference(self.sae,{},[1],'max')
 
+    def test_clamp_positive_floor_is_per_feature_and_only_raises(self):
+        with torch.no_grad():z=self.sae.encode((self.x-self.center)/self.scale)
+        on=int(z.gt(0).sum(0).argmax())                     # feature active in some rows
+        hi=float(z[:,on].max())
+        floor=torch.tensor([3.0,hi/2])                       # off feature raised to 3; on feature raised only where below hi/2
+        out=self.intervene(self.sae,self.x,[self.off,on],'clamp_positive',clamp_value=floor,
+            normalization_center=self.center,normalization_scale=self.scale)
+        znew=z.clone();znew[:,self.off]=3.0;znew[:,on]=torch.maximum(z[:,on],torch.tensor(hi/2))
+        expect=self.x+self.scale*(self.sae.decode(znew)-self.sae.decode(z)).detach()
+        self.assertTrue(torch.allclose(out,expect,atol=1e-5))
+        row=int(z[:,on].argmax())                            # row already above the floor: that feature is untouched
+        self.assertAlmostEqual(float(znew[row,on]),hi,places=6)
+        same=self.intervene(self.sae,self.x,[self.off],'clamp_positive',clamp_value=0.0,normalization_center=self.center,normalization_scale=self.scale)
+        self.assertTrue(torch.allclose(same,self.x,atol=1e-6))   # k = 0 floor is a no-op
+        for c,msg in ((None,'requires clamp_value'),([1.0,2.0,3.0],'one value per target'),([float('inf'),1.0],'finite')):
+            with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off,on],'clamp_positive',clamp_value=c)
+
+    def test_clamp_floor_is_strength_times_reference_or_absolute(self):
+        stats={'max':torch.full((24,),2.0),'p99':torch.full((24,),1.5)};stats['max'][3]=0.0
+        ckpt={'feature_stats':stats,'normalization':{'center':self.center,'scale':self.scale}}
+        floor,units=self.runner.clamp_floor(self.sae,ckpt,[1,5],5.0,'max')
+        self.assertTrue(torch.equal(floor,torch.tensor([10.0,10.0])))
+        self.assertEqual(units,{'clamp_value_source':'strength_x_reference','strength_reference':'max','clamp_latent_value':[10.0,10.0]})
+        floor,units=self.runner.clamp_floor(self.sae,ckpt,[1,5],0.0,'max',clamp_value=4.0)
+        self.assertEqual((floor,units['clamp_value_source'],units['clamp_latent_value']),(4.0,'absolute',[4.0,4.0]))
+        with self.assertRaisesRegex(ValueError,'not both'):self.runner.clamp_floor(self.sae,ckpt,[1],2.0,'max',clamp_value=4.0)
+        with self.assertRaisesRegex(ValueError,'>= 0'):self.runner.clamp_floor(self.sae,ckpt,[1],-1.0,'max')
+        with self.assertRaisesRegex(ValueError,r'Features \[3\]'):self.runner.clamp_floor(self.sae,ckpt,[3],1.0,'max')
+
     def test_intervention_step_must_be_branch_step_for_opening_delimiter(self):
         self.runner.check_intervention_step('opening_delimiter',1)
         self.runner.check_intervention_step('prompt_last',3)

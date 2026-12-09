@@ -42,10 +42,11 @@ def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit
 
 
 def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
-    """Per-feature scale for --mode add, from feature_stats over SAE Training.
+    """Per-feature activation scale for --mode add and clamp_positive, from the checkpoint's
+    feature_stats (computed over the whole outer SAE Training split).
 
     Returns (reference latent values, residual L2 norm moved per unit strength for each
-    feature). Refuses features that never fired on the SAE Training split.
+    feature). Refuses features that never fired on the SAE Training rows.
     """
     stats = checkpoint.get("feature_stats")
     if not stats or statistic not in stats:
@@ -60,6 +61,26 @@ def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
     columns = sae.decoder.weight.detach().float().cpu()[:, ids]            # [input_dim, n_features]
     residual_per_unit = ref * (scale[:, None] * columns).norm(dim=0)
     return ref, residual_per_unit
+
+
+def clamp_floor(sae, checkpoint, feature_ids, strength, statistic="max", clamp_value=None):
+    """Latent floor c for clamp_positive (z' = max(z, c)) and its record for the manifest.
+
+    Default: c_i = strength * feature_stats[statistic]_i, so strength k means "at least k x max".
+    `clamp_value` instead gives one absolute floor for every feature; then strength must be 0.
+    """
+    if clamp_value is not None:
+        if strength != 0:
+            raise ValueError("Give either --strength (multiple of --strength-reference) or --clamp-value, not both")
+        if not math.isfinite(clamp_value):
+            raise ValueError("--clamp-value must be finite")
+        return float(clamp_value), {"clamp_value_source": "absolute", "clamp_latent_value": [float(clamp_value)] * len(feature_ids)}
+    if not math.isfinite(strength) or strength < 0:
+        raise ValueError("clamp_positive strength must be a finite multiple >= 0 of the reference")
+    ref, _ = additive_reference(sae, checkpoint, feature_ids, statistic)
+    floor = strength * ref
+    return floor, {"clamp_value_source": "strength_x_reference", "strength_reference": statistic,
+                   "clamp_latent_value": floor.tolist()}
 
 
 def check_intervention_step(token_position, branch_index):
@@ -139,14 +160,15 @@ def main():
                                        "reconstruction_only", "add"], required=True,
                    help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
     p.add_argument("--strength", type=float, default=0.0,
-                   help="amplify/suppress: multiplicative factor; add: multiple of --strength-reference")
+                   help="amplify/suppress: multiplicative factor; add/clamp_positive: multiple k of --strength-reference")
     p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default="max",
-                   help="add mode: per-feature activation scale from the checkpoint's feature_stats")
+                   help="add/clamp_positive: per-feature activation scale from the checkpoint's feature_stats")
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
     p.add_argument("--split", choices=STEERING_SPLITS, default=FINAL_SPLIT,
                    help="Feature Validation for selection-time checks; Final Steering Evaluation only for frozen settings")
-    p.add_argument("--clamp-value", type=float)
+    p.add_argument("--clamp-value", type=float,
+                   help="clamp_positive only: one absolute latent floor for all features, instead of --strength x reference")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     p.add_argument("--model-sharding", choices=["single", "two-gpu"], default="single")
@@ -195,11 +217,11 @@ def main():
     norm = ckpt.get("normalization", {})
     center = norm.get("center"); scale = norm.get("scale")
     hook_kwargs = {"normalization_center": center, "normalization_scale": scale}
-    if a.mode == "clamp_positive":
-        if a.clamp_value is None:
-            raise ValueError("clamp_positive requires a validation-derived --clamp-value")
-        hook_kwargs["clamp_value"] = a.clamp_value
     strength_units = {}
+    if a.mode == "clamp_positive":
+        hook_kwargs["clamp_value"], strength_units = clamp_floor(sae, ckpt, feats, a.strength, a.strength_reference, a.clamp_value)
+    elif a.clamp_value is not None:
+        raise ValueError("--clamp-value is only used with --mode clamp_positive")
     if a.mode == "add":
         ref, residual_per_unit = additive_reference(sae, ckpt, feats, a.strength_reference)
         hook_kwargs["add_reference"] = ref

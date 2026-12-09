@@ -13,7 +13,8 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     z'_i = z_i + strength * add_reference_i, where add_reference holds one
     held-out activation scale per target feature (e.g. its max or p99 from the
     checkpoint's feature_stats); it moves the residual even where the feature is
-    off. clamp uses an explicit validation-derived value supplied as `clamp_value`.
+    off. clamp_positive sets z'_i = max(z_i, c_i): `clamp_value` is one value for
+    all target features or one per feature (e.g. strength * max from feature_stats).
 
     The SAE math runs in the SAE's own dtype/device (float32 checkpoints) and
     the result is cast back to the activation's dtype (e.g. bf16 Minitaur
@@ -42,8 +43,12 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
         znew[:,ids]=z[:,ids]+float(strength)*ref
     elif mode in {"ablate","suppress_to_zero"}:znew[:,ids]=0
     elif mode=="clamp_positive":
-        if clamp_value is None:raise ValueError("clamp_positive requires a validation-derived clamp_value")
-        znew[:,ids]=torch.clamp(z[:,ids],min=float(clamp_value))
+        if clamp_value is None:raise ValueError("clamp_positive requires clamp_value (one value or one per feature)")
+        c=torch.as_tensor(clamp_value,device=z.device,dtype=z.dtype).reshape(-1)
+        if c.numel()==1:c=c.expand(ids.numel())
+        if c.numel()!=ids.numel():raise ValueError("clamp_value needs one value or one value per target feature")
+        if not torch.all(torch.isfinite(c)):raise ValueError("clamp_value must be finite")
+        znew[:,ids]=torch.maximum(z[:,ids],c)
     elif mode=="replace":
         if replacement is None:raise ValueError("replace requires replacement latent values")
         znew[:,ids]=torch.as_tensor(replacement,device=z.device,dtype=z.dtype)
