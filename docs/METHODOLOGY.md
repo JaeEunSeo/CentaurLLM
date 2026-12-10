@@ -10,15 +10,45 @@ Primary task: the Wilson et al. (2014) Horizon Task from the locally held Psych-
 
 ## Activations and SAE
 
-Activation convention: output of a selected decoder block (0-based, post-block residual stream) at either the last prompt token or the validated opening delimiter token. The default pipeline uses opening delimiter for response-aligned features. No human response/reward continuation is appended. Shards are resumable only when run manifests match.
+Activation convention: output of a selected decoder block (0-based, post-block residual stream) at either the last prompt token or the validated opening delimiter token. The default pipeline uses opening delimiter for response-aligned features. For opening-delimiter extraction, the shared ` <<` delimiter is
+consumed without appending either candidate arm label. The post-block
+activation at this step is aligned with the branch-choice logits.
+Steering validates that the first diverging candidate token immediately
+follows this delimiter. No human response/reward continuation is appended. Shards are resumable only when run manifests match.
 
-The SAE supports ReLU Top-K or L1 sparsity. `scripts/split_sae_train_validation.py` forms connected components within the outer SAE Training split. Rows are joined when they share a `participant_group_id` or an exact prompt string in any of `full_prefix_prompt`, `game_local_prompt`, or `game_local_with_instructions_prompt`; exact text is SHA-256 hashed byte-for-byte. Each component is assigned wholly to one internal fold. The split uses seed 42 and a requested validation fraction of 0.1 by default; the report records the realized fraction and its deviation because component sizes can prevent an exact match. When activation metadata does not carry the prompts, pass the aligned context CSV using `--contexts` so the script can join all three hashes by `unique_prompt_id` and verify group/split alignment. Missing prompt metadata fails closed unless `--legacy-participant-only` is explicitly selected; that legacy mode does not protect against duplicate-prompt leakage. Do not use Feature Discovery, Feature Validation, Final Steering Evaluation, or Psych-101 holdout rows to tune SAE hyperparameters. Fit normalization on the internal SAE training rows only and persist the center/scale. Evaluate reconstruction, explained variance, L0, dead features, and activation frequency on the internal validation rows. The current trainer is a simple baseline, not a claim that a particular SAE objective/hyperparameter is scientifically optimal. Assess multiple seeds and sparsity settings before feature conclusions.
+The SAE supports ReLU Top-K or L1 sparsity. `scripts/split_sae_train_validation.py` forms connected components within the outer SAE Training split. Rows are joined when they share a `participant_group_id` or an exact prompt string in any of `full_prefix_prompt`, `game_local_prompt`, or `game_local_with_instructions_prompt`; exact text is SHA-256 hashed byte-for-byte. Each component is assigned wholly to one internal fold. The split uses seed 42 and a requested validation fraction of 0.1 by default; the report records the realized fraction and its deviation because component sizes can prevent an exact match. When activation metadata does not carry the prompts, pass the aligned context CSV using `--contexts` so the script can join all three hashes by `unique_prompt_id` and verify group/split alignment. Missing prompt metadata fails closed unless `--legacy-participant-only` is explicitly selected; that legacy mode does not protect against duplicate-prompt leakage. Do not use Feature Discovery, Feature Validation, Final Steering Evaluation, or Psych-101 holdout rows to tune SAE hyperparameters. Fit normalization on the internal SAE training rows only and persist
+the center/scale. Center each activation dimension independently and
+divide all dimensions by one shared scalar so that the mean
+per-dimension variance is one. Apply the same fitted transformation to
+internal validation and subsequent evaluation rows.
+
+Decoder feature vectors are constrained to unit L2 norm. The encoder
+is initialized from the decoder transpose. The trainer removes the
+parallel decoder-gradient component and renormalizes decoder vectors
+after optimizer updates.
+
+For Top-K training, AuxK provides an auxiliary reconstruction objective
+for dead latents using the main reconstruction residual. The default
+auxiliary latent count is half the input dimension and the default
+loss coefficient is 1/32. AuxK can be disabled with `--aux-k 0`.
+These defaults are implementation settings, not empirically optimized
+scientific conclusions. Evaluate reconstruction, explained variance, L0, dead features, and activation frequency on the internal validation rows. The current trainer is a simple baseline, not a claim that a particular SAE objective/hyperparameter is scientifically optimal. Assess multiple seeds and sparsity settings before feature conclusions.
 
 ## Feature discovery and intervention
 
-Associations use nuisance-adjusted residual correlations and discovery-split BH correction; candidate IDs are selected on Feature Discovery only. `scripts/build_feature_metadata.py` joins by unique prompt ID and matching prompt variant, while keeping activation/metadata row order aligned and excluding final/Psych-101 test rows. Participant-group bootstrap intervals are reported for discovery-selected features. Treat Feature Validation as confirmatory and declare validation multiplicity before interpretation. `scripts/evaluate_steering.py` runs paired interventions against a matching baseline context set; it requires the feature list to be supplied and does not select features automatically.
+Associations use nuisance-adjusted residual correlations with
+participant-group cluster-robust inference. Discovery applies
+Benjamini-Hochberg correction to Horizon 6 p-values across all
+feature-outcome tests. Discovery candidates additionally use
+participant-cluster bootstrap confidence intervals for the
+Horizon 6 minus Horizon 1 correlation difference.
 
-Steering computes SAE latent changes and maps decoder differences back to the residual stream while preserving the SAE reconstruction residual. Intervention modes include amplify, suppress, ablate, validation-derived clamp, and matched random-feature control. Zero-strength intervention should reproduce baseline logits within numerical tolerance. Steering output must include zero-strength and random-feature controls before causal claims.
+Feature Validation applies Holm correction to Horizon 6 p-values
+across the discovery candidates. Candidate generation uses Feature
+Discovery only; the validated feature list is frozen before
+Final Steering Evaluation. `scripts/build_feature_metadata.py` joins by unique prompt ID and matching prompt variant, while keeping activation/metadata row order aligned and excluding final/Psych-101 test rows. Participant-group bootstrap intervals are reported for discovery-selected features. Treat Feature Validation as confirmatory and declare validation multiplicity before interpretation. `scripts/evaluate_steering.py` runs paired interventions against a matching baseline context set; it requires the feature list to be supplied and does not select features automatically.
+
+Steering computes SAE latent changes and maps decoder differences back to the residual stream while preserving the SAE reconstruction residual. Intervention modes include amplify, suppress, ablate, validation-derived clamp, and matched random-feature control. Multiplicative amplify cannot move a latent that is zero in a context, so `--mode add` adds `strength × feature_stats[--strength-reference]` (max or percentile over all outer SAE Training rows, including the internal validation fold) to the target latents; the run manifest records the strength in latent units and as the residual L2 change. These descriptive feature scales use the full outer SAE Training split; normalization and SAE fitting still use only the internal training fold. `--mode reconstruction_only` measures SAE splice-in quality (per-row `paired_branch_kl`, human-choice NLL). Strengths and splice-in checks are run with `--split "Feature Validation"`; `Final Steering Evaluation` (default) is only for frozen settings. With `--token-position opening_delimiter` the runner refuses candidates whose branch token is not right after ` <<`, so the intervened step is the step whose logits give the choice. Zero-strength intervention should reproduce baseline logits within numerical tolerance. Steering output must include zero-strength and random-feature controls before causal claims.
 
 ## Behavioral and cognitive analyses
 
@@ -27,3 +57,21 @@ Behavioral comparisons are paired by prompt and clustered by participant group. 
 ## Provisional decisions
 
 The existing split remains provisional pending analysis of experiment imbalance and exact-context exclusions. The current feature association implementation's residualization is linear; it does not identify causal representation by itself. Interpret steering causally only with matched prompts, prespecified features, controls, confidence intervals, and no split leakage.
+
+
+## GPU execution and provenance
+
+The pipeline supports single-GPU execution and explicit two-GPU
+model sharding, together with full or chunked prefill.
+
+Independent GPU pairs can process disjoint context shards.
+Result merging verifies experiment compatibility, source manifests,
+and unique context-variant keys before downstream use.
+
+Keep the model revision, prompt variant, layer, token position,
+dtype, and execution configuration recorded in run manifests.
+Activation extraction, SAE training, baseline evaluation, and
+steering must use compatible artifact configurations.
+
+See `GPU_SETUP.md` for execution guidance and
+`VALIDATION_STATUS.md` for observed test results and limitations.
