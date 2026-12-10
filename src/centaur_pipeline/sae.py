@@ -156,9 +156,9 @@ def train_sae(train_path, validation_path, output_dir, expansion_factor=4, dicti
         save({"model":model.state_dict(),"optimizer":opt.state_dict(),"epoch":epoch,"config":ckpt_config,
           "normalization":{"center":center,"scale":scale,"convention":NORMALIZATION_CONVENTION},
           "rows_since_fired":rows_since_fired.cpu(),"run_manifest_fingerprint":manifest["manifest_fingerprint"]})
-    # Per-feature activation scale for steering strengths and matched controls. Uses every
-    # outer SAE Training row (train + internal validation): rare features fire on too few
-    # internal-validation rows for a stable max, and no other split is touched.
+    # Descriptive per-feature activation scale for steering strengths and matched
+    # controls. Statistics cover the complete outer SAE Training split, including the
+    # internal validation fold; Feature Discovery/Validation and Final holdout stay unused.
     model.eval(); state=torch.load(checkpoint,map_location="cpu",weights_only=False)
     state["feature_stats"]={"split":"SAE Training (train + internal validation)",
                             **feature_activation_stats(model,torch.cat([train_n,val_n]),batch_size,device)}

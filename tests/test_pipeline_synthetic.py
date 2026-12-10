@@ -12,7 +12,7 @@ except ImportError: torch=None
 from centaur_pipeline.cognitive import choice_probability,fit_wilson_model,recover_parameters
 from centaur_pipeline.behavior import paired_intervention_summary
 from centaur_pipeline.discovery import benjamini_hochberg
-from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest
+from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest,write_or_validate_run_lock
 from result_storage import merge_result_shards
 
 @unittest.skipIf(torch is None,"PyTorch is not installed; synthetic model integration needs CPU PyTorch")
@@ -67,6 +67,7 @@ class TinyModelIntegration(unittest.TestCase):
                 if position_ids is None:
                     position_ids=torch.arange(past_length,past_length+input_ids.shape[1],device=input_ids.device).unsqueeze(0)
                 self.call_trace.append({'input_ids':input_ids.detach().cpu().tolist(),
+                  'input_device':str(input_ids.device),
                   'past_key_values_is_none':past_key_values is None,
                   'attention_mask':None if attention_mask is None else attention_mask.detach().cpu().tolist(),
                   'position_ids':position_ids.detach().cpu().tolist()})
@@ -80,6 +81,7 @@ class TinyModelIntegration(unittest.TestCase):
                 super().__init__();self.model=Backbone(8);self.lm_head=torch.nn.Linear(8,130,bias=False)
                 self.config=type('Config',(),{'max_position_embeddings':4096})()
             def forward(self,input_ids,**kwargs):return self.model(input_ids,**kwargs)
+            def get_input_embeddings(self):return self.model.embed
         torch.manual_seed(5);return LM().eval()
 
     def naive_seq_logprob(self,model,tok,prompt,candidate):
@@ -108,6 +110,14 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertTrue(0<score['branch_probability_a']<1)
         self.assertTrue(0<score['branch_probability_b']<1)
         self.assertTrue(0<score['branch_vocabulary_mass']<=1)
+
+    def test_single_device_full_prefill_defaults_match_explicit_legacy_call(self):
+        tok=self.make_tokenizer();args=('Psych task. You press',' <<A>>',' <<B>>','cpu',4096)
+        implicit=self.score(self.make_lm(),tok,*args)
+        explicit=self.score(self.make_lm(),tok,*args,prefill_mode='full',prefill_chunk_size=512)
+        self.assertEqual(implicit['candidate_ids_a'],explicit['candidate_ids_a'])
+        self.assertAlmostEqual(implicit['branch_probability_a'],explicit['branch_probability_a'],places=7)
+        self.assertEqual(implicit['prefill_forward_count'],1)
 
     def test_chunked_prefill_matches_full_scoring_and_preserves_cache_positions(self):
         prompt='Psych task. You press';candidate_a=' <<A>>';candidate_b=' <<B>>'
@@ -152,6 +162,141 @@ class TinyModelIntegration(unittest.TestCase):
             self.assertTrue(lm_head_shapes)
             self.assertTrue(all(shape==(1,8) for shape in lm_head_shapes))
 
+    def test_full_and_chunked_activation_extraction_match_exact_target_token(self):
+        from centaur_pipeline.activation import extract_one
+        tok=self.make_tokenizer();prompt='long synthetic prompt across chunks'
+        for token_position in ('prompt_last','opening_delimiter'):
+            full,_=extract_one(self.make_lm(),tok,prompt,[0],token_position)
+            for chunk_size in (1,3,7):
+                chunked,info=extract_one(self.make_lm(),tok,prompt,[0],token_position,
+                    prefill_mode='chunked',prefill_chunk_size=chunk_size)
+                self.assertTrue(torch.allclose(full[0],chunked[0],atol=1e-6,rtol=1e-6))
+                self.assertEqual(info['selected_token_index'],info['input_token_count']-1)
+                self.assertEqual(info['prefill_mode'],'chunked')
+
+    def test_chunked_steering_hooks_fire_once_at_target_token_call(self):
+        prompt='synthetic prompt';tok=self.make_tokenizer();a=' <<A>>';b=' <<B>>'
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        for token_position in ('prompt_last','opening_delimiter'):
+            model=self.make_lm();sae=SparseAutoencoder(8,16,top_k=2)
+            ids=tok(prompt,add_special_tokens=True).input_ids
+            prefill_calls=math.ceil(len(ids)/4)
+            expected=prefill_calls-1 if token_position=='prompt_last' else prefill_calls
+            with SAESteeringHook(model,0,sae,[0],'amplify',0.0,token_index=-1,
+                                 apply_on_call=expected) as hook:
+                score=self.score(model,tok,prompt,a,b,'cpu',4096,
+                    prefill_mode='chunked',prefill_chunk_size=4)
+            hook.assert_applied_once(expected)
+            self.assertGreaterEqual(hook.calls,score['prefill_forward_count']+1)
+            self.assertEqual(hook.applied_calls,[expected])
+
+    def test_nonzero_steering_matches_full_and_chunked_at_both_target_positions(self):
+        from centaur_pipeline.activation import extract_one
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        tok=self.make_tokenizer(delimiter_anywhere=True)
+        prompt='synthetic prompt across chunk boundaries';candidate_a=' <<A>>';candidate_b=' <<B>>'
+        chunk_size=5
+        for token_position in ('prompt_last','opening_delimiter'):
+            runs={}
+            for prefill_mode in ('full','chunked'):
+                model=self.make_lm();sae=SparseAutoencoder(8,16,top_k=4)
+                extracted,_=extract_one(model,tok,prompt,[0],token_position,
+                    prefill_mode=prefill_mode,prefill_chunk_size=chunk_size)
+                prompt_ids=tok(prompt,add_special_tokens=True).input_ids
+                prefill_calls=(math.ceil(len(prompt_ids)/chunk_size) if prefill_mode=='chunked' else 1)
+                expected_call=(prefill_calls-1 if token_position=='prompt_last' else prefill_calls)
+                before=[];after=[]
+                def capture(target):
+                    seen={'n':0}
+                    def hook(_module,_inputs,output):
+                        call=seen['n'];seen['n']+=1
+                        if call==expected_call:
+                            hidden=output[0] if isinstance(output,tuple) else output
+                            target.append(hidden[:,-1,:].detach().cpu())
+                    return hook
+                before_handle=model.model.layers[0].register_forward_hook(capture(before))
+                try:
+                    with SAESteeringHook(model,0,sae,list(range(16)),'ablate',1.0,
+                                         token_index=-1,apply_on_call=expected_call) as steering_hook:
+                        after_handle=model.model.layers[0].register_forward_hook(capture(after))
+                        try:
+                            score=self.score(model,tok,prompt,candidate_a,candidate_b,'cpu',4096,
+                                prefill_mode=prefill_mode,prefill_chunk_size=chunk_size)
+                        finally:
+                            after_handle.remove()
+                    steering_hook.assert_applied_once(expected_call)
+                finally:
+                    before_handle.remove()
+                self.assertEqual(len(before),1);self.assertEqual(len(after),1)
+                self.assertTrue(torch.allclose(before[0].squeeze(0),extracted[0],atol=1e-6,rtol=1e-6))
+                self.assertGreater(float((after[0]-before[0]).abs().max()),1e-7)
+                runs[prefill_mode]=(score,before[0],after[0],after[0]-before[0])
+            full,chunked=runs['full'],runs['chunked']
+            self.assertEqual(full[0]['branch_index'],chunked[0]['branch_index'])
+            self.assertAlmostEqual(full[0]['branch_probability_a'],chunked[0]['branch_probability_a'],delta=1e-5)
+            self.assertTrue(torch.allclose(full[1],chunked[1],atol=1e-6,rtol=1e-6))
+            self.assertTrue(torch.allclose(full[2],chunked[2],atol=1e-6,rtol=1e-6))
+            self.assertTrue(torch.allclose(full[3],chunked[3],atol=1e-6,rtol=1e-6))
+
+    def test_opening_delimiter_extraction_matches_steering_delimiter_forward(self):
+        from centaur_pipeline.activation import extract_one
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        tok=self.make_tokenizer(delimiter_anywhere=True);prompt='delimiter alignment prompt'
+        model=self.make_lm()
+        extracted,_=extract_one(model,tok,prompt,[0],'opening_delimiter')
+        sae=SparseAutoencoder(8,16,top_k=4);observed=[]
+        calls={'n':0}
+        def capture(_module,_inputs,output):
+            call=calls['n'];calls['n']+=1
+            if call==1:
+                hidden=output[0] if isinstance(output,tuple) else output
+                observed.append(hidden[:,-1,:].detach().cpu())
+        handle=model.model.layers[0].register_forward_hook(capture)
+        try:
+            with SAESteeringHook(model,0,sae,[0],'amplify',0.0,token_index=-1,apply_on_call=1) as hook:
+                self.score(model,tok,prompt,' <<A>>',' <<B>>','cpu',4096)
+            hook.assert_applied_once(1)
+        finally:
+            handle.remove()
+        self.assertEqual(len(observed),1)
+        self.assertTrue(torch.allclose(extracted[0],observed[0].squeeze(0),atol=1e-6,rtol=1e-6))
+
+    def test_activation_inputs_use_embedding_device(self):
+        from centaur_pipeline.activation import extract_one
+        model=self.make_lm();tok=self.make_tokenizer()
+        extract_one(model,tok,'device check',[0],'prompt_last')
+        self.assertTrue(model.model.call_trace)
+        self.assertTrue(all(call['input_device']==str(model.get_input_embeddings().weight.device)
+                            for call in model.model.call_trace))
+
+    def test_activation_resume_rejects_prefill_manifest_mismatch(self):
+        from centaur_pipeline.activation import extract_dataset
+        tok=self.make_tokenizer();row={'unique_prompt_id':'p1','split':'SAE Training','p':'context'}
+        with tempfile.TemporaryDirectory() as d:
+            kwargs=dict(rows=[row],layer_indices=[0],prompt_column='p',variant='full_prefix',
+                split='SAE Training',token_position='prompt_last',output_dir=d,model_id='tiny',
+                model_revision='r1',dtype='float32',device='cpu',input_data_fingerprint='abc')
+            extract_dataset(self.make_lm(),tok,model_sharding='single',prefill_mode='full',**kwargs)
+            manifest=Path(d)/'activation_run_shard_0.manifest.json'
+            before=manifest.read_text()
+            with self.assertRaisesRegex(ValueError,'manifest mismatch'):
+                extract_dataset(self.make_lm(),tok,model_sharding='single',prefill_mode='chunked',
+                    prefill_chunk_size=2,**kwargs)
+            self.assertEqual(manifest.read_text(),before)
+
+    def test_zero_strength_hook_preserves_baseline_branch_probability(self):
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        tok=self.make_tokenizer();prompt='short prompt';a=' <<A>>';b=' <<B>>'
+        baseline=self.score(self.make_lm(),tok,prompt,a,b,'cpu',4096)
+        model=self.make_lm();sae=SparseAutoencoder(8,16,top_k=2)
+        with SAESteeringHook(model,0,sae,[0],'amplify',0.0,token_index=-1,apply_on_call=1) as hook:
+            steered=self.score(model,tok,prompt,a,b,'cpu',4096)
+        hook.assert_applied_once(1)
+        self.assertAlmostEqual(steered['branch_probability_a'],baseline['branch_probability_a'],places=7)
     def test_activation_position_and_hook_lifecycle(self):
         model=self.make_lm();tok=self.make_tokenizer();prompt='context You press'
         acts,meta=self.extract(model,tok,prompt,[0],'opening_delimiter',' <<','cpu')
@@ -254,6 +399,8 @@ class TinyModelIntegration(unittest.TestCase):
         # Minitaur runs in bf16 while SAE checkpoints are float32.
         torch.manual_seed(5);x=torch.randn(4,12);_,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)
         xb=x.to(torch.bfloat16)
+        self.assertEqual(next(sae.parameters()).device,xb.device)
+        self.assertEqual(next(sae.parameters()).dtype,torch.float32)
         zero=self.intervene(sae,xb,[1],'amplify',0.0,normalization_center=center,normalization_scale=scale)
         self.assertEqual(zero.dtype,torch.bfloat16);self.assertTrue(torch.equal(zero,xb))
         ablated=self.intervene(sae,xb,list(range(24)),'ablate',1.0,normalization_center=center,normalization_scale=scale)
@@ -263,6 +410,23 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertEqual(recon.dtype,torch.bfloat16)
 
 class StatisticalAndManifestTests(unittest.TestCase):
+    def test_activation_extraction_defaults_to_local_model_files(self):
+        spec=importlib.util.spec_from_file_location('extract_activations_policy',ROOT/'scripts/extract_activations.py')
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        parser=module.argparse.ArgumentParser();module.add_local_model_loading_options(parser)
+        self.assertTrue(parser.parse_args([]).local_files_only)
+        self.assertFalse(parser.parse_args(['--allow-network-model-download']).local_files_only)
+
+    def test_gpu_pair_validation_supports_only_disjoint_supported_layouts(self):
+        from centaur_pipeline.gpu_config import parse_gpu_ids,validate_gpu_configuration
+        self.assertEqual(validate_gpu_configuration([0,1],'single',4),[(0,),(1,)])
+        self.assertEqual(validate_gpu_configuration([0,1],'two-gpu',4),[(0,1)])
+        self.assertEqual(validate_gpu_configuration([0,1,2,3],'two-gpu',4),[(0,1),(2,3)])
+        for ids,mode in (([0,0],'single'),([0,1,2],'two-gpu'),([0,1,2,3,4,5],'two-gpu')):
+            with self.assertRaises(ValueError):validate_gpu_configuration(ids,mode,8)
+        with self.assertRaises(ValueError):parse_gpu_ids('0 x')
+        with self.assertRaises(ValueError):validate_gpu_configuration([0,4],'single',4)
+
     def test_cognitive_parameter_recovery_and_expected_likelihood(self):
         result=recover_parameters(n=2500,seed=23)
         self.assertTrue(result['fit']['success'])
@@ -275,6 +439,16 @@ class StatisticalAndManifestTests(unittest.TestCase):
             path=Path(d)/'run.json';m=make_run_manifest({'dtype':'bf16','seed':42},{'data':'abc'});write_or_validate_manifest(path,m)
             write_or_validate_manifest(path,m)
             with self.assertRaises(ValueError):write_or_validate_manifest(path,make_run_manifest({'dtype':'fp16','seed':42},{'data':'abc'}))
+    def test_pipeline_run_lock_refuses_changed_config_and_unmanifested_outputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'run';path=root/'role_b_pipeline.manifest.json'
+            write_or_validate_run_lock(path,{'prefill':'chunked','revision':'r1'},{'contexts':'abc'})
+            write_or_validate_run_lock(path,{'prefill':'chunked','revision':'r1'},{'contexts':'abc'})
+            with self.assertRaisesRegex(ValueError,'manifest mismatch'):
+                write_or_validate_run_lock(path,{'prefill':'full','revision':'r1'},{'contexts':'abc'})
+            legacy=Path(d)/'legacy';legacy.mkdir();(legacy/'layer_selection.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError,'no manifest'):
+                write_or_validate_run_lock(legacy/'role_b_pipeline.manifest.json',{}, {})
     def test_participant_bootstrap_and_fdr_are_bounded(self):
         from centaur_pipeline.behavior import bootstrap_mean_ci
         r=bootstrap_mean_ci([0.1,0.2,0.3,0.4],['a','a','b','b'],n_boot=100,seed=2)
@@ -414,6 +588,50 @@ class StatisticalAndManifestTests(unittest.TestCase):
                 m=p.with_suffix(p.suffix+'.manifest.json');m.write_text(json.dumps(base));mans.append(m)
             out=d/'merged.csv';res=merge_result_shards(paths,out,mans);self.assertEqual(res['row_count'],2)
             with paths[1].open('a') as f:pass
+    def test_merged_baseline_manifest_is_steering_compatible_and_non_overwriting(self):
+        from centaur_pipeline.provenance import file_sha256,fingerprint
+        from result_storage import RESULT_FIELDS
+        spec=importlib.util.spec_from_file_location('test_steering_runner_for_merge',ROOT/'tests/test_steering_runner.py')
+        steering_tests=importlib.util.module_from_spec(spec);spec.loader.exec_module(steering_tests)
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);contexts=d/'contexts.csv';contexts.write_text('unique_prompt_id,split\np1,Feature Validation\n')
+            inputs={'contexts_csv_sha256':file_sha256(contexts),'filtered_ids_and_split_sha256':'split-hash'}
+            paths=[];manifests=[];source_fingerprints=[]
+            common={'model_id':'model','model_revision':'rev','dtype':'bfloat16','device':'cuda',
+                'model_sharding':'two-gpu','prefill_mode':'chunked','prefill_chunk_size':128,
+                'model_device_map':{'model.embed_tokens':'0'},'num_shards':2}
+            for shard in range(2):
+                config={**common,'shard_index':shard}
+                manifest=make_run_manifest(config,inputs,run_id=f'run{shard}')
+                manifest['experiment_fingerprint']=fingerprint({'config':common,'input_fingerprints':inputs})
+                source_fingerprints.append(manifest['config_fingerprint'])
+                path=d/f'shard{shard}.csv';paths.append(path)
+                with path.open('w',newline='',encoding='utf-8') as f:
+                    writer=csv.DictWriter(f,fieldnames=RESULT_FIELDS);writer.writeheader()
+                    row={key:'' for key in RESULT_FIELDS};row.update(unique_prompt_id=f'p{shard}',
+                        prompt_variant='full_prefix',split='Feature Validation',model_id='model',
+                        model_revision='rev',dtype='bfloat16',config_fingerprint=manifest['config_fingerprint'])
+                    writer.writerow(row)
+                m=path.with_suffix(path.suffix+'.manifest.json');m.write_text(json.dumps(manifest));manifests.append(m)
+            output=d/'baseline.csv'
+            merge_result_shards(paths,output,manifests)
+            merged_manifest_path=output.with_suffix(output.suffix+'.manifest.json')
+            merged=json.loads(merged_manifest_path.read_text())
+            self.assertEqual(merged['merged_source_config_fingerprints'],source_fingerprints)
+            runner=steering_tests.load_runner()
+            verified,_=runner.validate_baseline_manifest(output,inputs['contexts_csv_sha256'],{
+                'model_id':'model','model_revision':'rev','dtype':'bfloat16','device':'cuda',
+                'model_sharding':'two-gpu','prefill_mode':'chunked','prefill_chunk_size':128,
+                'model_device_map':{'model.embed_tokens':'0'}})
+            self.assertEqual(verified['manifest_fingerprint'],merged['manifest_fingerprint'])
+            tampered=dict(merged);tampered['merged_source_config_fingerprints']=['untrusted']
+            merged_manifest_path.write_text(json.dumps(tampered))
+            with self.assertRaisesRegex(ValueError,'Merged baseline shard provenance'):
+                runner.validate_baseline_manifest(output,inputs['contexts_csv_sha256'],{})
+            merged_manifest_path.write_text(json.dumps(merged))
+            original=output.read_bytes()
+            with self.assertRaises(FileExistsError):merge_result_shards(paths,output,manifests)
+            self.assertEqual(output.read_bytes(),original)
 
 class WilsonFitValidationTests(unittest.TestCase):
     def test_equal_information_group_reports_alpha_as_not_identifiable(self):

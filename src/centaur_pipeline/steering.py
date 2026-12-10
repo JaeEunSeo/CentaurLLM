@@ -69,15 +69,15 @@ class SAESteeringHook:
     """Intervene at `token_index` of the layer output.
 
     `apply_on_call=None` intervenes on every forward pass. An integer n intervenes
-    only on the n-th (0-based) forward pass inside the context: 0 is the prompt
-    prefill (prompt_last position), 1 is the first cached step, which in
-    score_choice_pair is the shared ` <<` opening-delimiter token.
+    only on the n-th (0-based) call through the selected decoder block. Call
+    numbers are supplied by the runner from the prompt chunk count and token
+    branch position, then checked after scoring.
     """
     def __init__(self,model,layer_index,sae,feature_ids,mode="amplify",strength=0.0,token_index=-1,apply_on_call=None,**kwargs):
         if apply_on_call is not None and apply_on_call<0:raise ValueError("apply_on_call must be None or >= 0")
         self.model=model;self.layer_index=layer_index;self.sae=sae;self.feature_ids=feature_ids
         self.mode=mode;self.strength=strength;self.token_index=token_index;self.apply_on_call=apply_on_call
-        self.calls=0;self.applied=False;self.kwargs=kwargs;self.handle=None
+        self.calls=0;self.applied=False;self.applied_calls=[];self.kwargs=kwargs;self.handle=None
     def __enter__(self):
         blocks=getattr(getattr(self.model,"model",None),"layers",None)
         if blocks is None:raise TypeError("Model must expose model.model.layers")
@@ -90,9 +90,14 @@ class SAESteeringHook:
             if not 0<=idx<hidden.shape[1]:raise IndexError("token_index out of range for this forward pass")
             changed=hidden.clone();changed[:,idx,:]=intervene_latent(self.sae,hidden[:,idx,:],self.feature_ids,
                 self.mode,self.strength,**self.kwargs)
-            self.applied=True
+            self.applied=True;self.applied_calls.append(call)
             return (changed,*output[1:]) if isinstance(output,tuple) else changed
         self.handle=blocks[self.layer_index].register_forward_hook(hook);return self
     def __exit__(self,exc_type,exc,tb):
         if self.handle is not None:self.handle.remove();self.handle=None
         return False
+
+    def assert_applied_once(self, expected_call):
+        if self.applied_calls != [expected_call]:
+            raise RuntimeError(f"Steering hook must apply exactly once at call {expected_call}; "
+                               f"observed {self.applied_calls} across {self.calls} calls")

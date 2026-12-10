@@ -138,6 +138,8 @@ def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_
     if effective and needed>effective: raise ContextTooLong(f"context plus continuation {needed} exceeds model limit {effective}; no truncation applied")
     prefix=torch.tensor([pids],dtype=torch.long,device=device)
     logits,past=_prefill_prompt(model,prefix,device,prefill_mode,prefill_chunk_size)
+    prefill_forward_count=(math.ceil(len(pids)/prefill_chunk_size)
+        if prefill_mode=='chunked' else 1)
     k=first_divergence(ids_a,ids_b)
     if k>=len(ids_a) or k>=len(ids_b): raise ContextFailure('candidate strings have no distinct branch token')
     sequence_logprob_a=logits.new_zeros(()); sequence_logprob_b=logits.new_zeros(())
@@ -176,7 +178,8 @@ def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_
       'sequence_logprob_a':float(sequence_logprob_a.item()),'sequence_logprob_b':float(sequence_logprob_b.item()),
       'sequence_probability_a':seq_prob_a,'sequence_probability_b':seq_prob_b,
       'boundary_status':'stable_exact_concatenation','max_input_tokens':effective,
-      'prefill_mode':prefill_mode,'prefill_chunk_size':prefill_chunk_size if prefill_mode=='chunked' else None}
+      'prefill_mode':prefill_mode,'prefill_chunk_size':prefill_chunk_size if prefill_mode=='chunked' else None,
+      'prefill_forward_count':prefill_forward_count}
 
 def _load_model(model_id,revision,device,dtype,local_files_only,attn,
                 model_sharding='single'):
@@ -235,6 +238,7 @@ def main():
     ap.add_argument('--device',default='cuda');ap.add_argument('--dtype',choices=['bfloat16','float16'],default='bfloat16')
     ap.add_argument('--attn-implementation',default='sdpa');ap.add_argument('--variants',default=','.join(VARIANTS))
     ap.add_argument('--limit',type=int,default=0);ap.add_argument('--local-files-only',action='store_true');ap.add_argument('--load-only',action='store_true')
+    ap.add_argument('--load-report',type=Path,default=None,help='Optional new path for the --load-only JSON report')
     ap.add_argument('--split',default=None,help='Optional exact dataset split filter')
     ap.add_argument('--experiment',action='append',default=[],help='Experiment ID filter; may be repeated')
     ap.add_argument('--shard-index',type=int,default=0);ap.add_argument('--num-shards',type=int,default=1)
@@ -300,8 +304,12 @@ def main():
         report={'model_id':a.model_id,'revision':a.revision,'dtype':a.dtype,'device':device,'architecture':model.config.architectures,
           'layers':model.config.num_hidden_layers,'hidden_size':model.config.hidden_size,'context_limit':getattr(model.config,'max_position_embeddings',None),
           'parameter_count':sum(p.numel() for p in model.parameters()),'frozen':all(not p.requires_grad for p in model.parameters()),
-          'load_seconds':time.time()-started,'peak_gpu_memory_bytes':_gpu_memory_bytes()}
-        Path(__file__).with_name('model_loading_smoke.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8');print(json.dumps(report,indent=2));return
+          'load_seconds':time.time()-started,'peak_gpu_memory_bytes':_gpu_memory_bytes(),
+          'gpu_memory_peaks_by_device':gpu_memory_report(active_gpu_indices)}
+        report_path=a.load_report or Path(__file__).with_name('model_loading_smoke.json')
+        if report_path.exists():raise FileExistsError(f'Load report already exists; choose a new --load-report path: {report_path}')
+        report_path.parent.mkdir(parents=True,exist_ok=True)
+        report_path.write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8');print(json.dumps(report,indent=2));return
     if not a.contexts.exists():raise FileNotFoundError(a.contexts)
     selected_ids=[];split_pairs=[]
     for rr in iter_selected_rows(a.contexts,a.split,a.experiment,a.shard_index,a.num_shards,a.limit):
