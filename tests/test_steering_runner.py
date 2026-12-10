@@ -58,4 +58,52 @@ class ReconstructionOnlyTests(unittest.TestCase):
         self.assertEqual(intervene_latent(sae,xb,[],'reconstruction_only',normalization_center=center,normalization_scale=scale).dtype,torch.bfloat16)
         with self.assertRaisesRegex(ValueError,'At least one target feature'):intervene_latent(sae,x,[],'ablate',1.0)
 
+@unittest.skipIf(torch is None,"PyTorch is not installed")
+class AdditiveSteeringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.runner=load_runner()
+
+    def setUp(self):
+        from centaur_pipeline.sae import SparseAutoencoder,normalize_fit
+        from centaur_pipeline.steering import intervene_latent
+        self.intervene=intervene_latent
+        torch.manual_seed(11);self.x=torch.randn(6,12)*3+1;_,self.center,self.scale=normalize_fit(self.x)
+        self.sae=SparseAutoencoder(12,24,top_k=2)
+        with torch.no_grad():z=self.sae.encode((self.x-self.center)/self.scale)
+        self.off=[i for i in range(24) if not bool((z[:,i]>0).any())][0]   # inactive in every row
+
+    def test_add_moves_inactive_feature_by_reference_times_decoder_column(self):
+        ref=torch.tensor([2.5]);out=self.intervene(self.sae,self.x,[self.off],'add',.8,add_reference=ref,
+            normalization_center=self.center,normalization_scale=self.scale)
+        expect=self.scale*(.8*2.5)*self.sae.decoder.weight[:,self.off].detach()
+        self.assertTrue(torch.allclose(out-self.x,expect.expand_as(self.x),atol=1e-5))
+        amp=self.intervene(self.sae,self.x,[self.off],'amplify',.8,normalization_center=self.center,normalization_scale=self.scale)
+        self.assertTrue(torch.allclose(amp,self.x,atol=1e-6))       # multiplicative amplify cannot move an off feature
+        zero=self.intervene(self.sae,self.x,[self.off],'add',0.0,add_reference=ref,normalization_center=self.center,normalization_scale=self.scale)
+        self.assertTrue(torch.allclose(zero,self.x,atol=1e-6))
+
+    def test_add_keeps_bf16_dtype(self):
+        out=self.intervene(self.sae,self.x.to(torch.bfloat16),[self.off],'add',1.0,add_reference=[1.0],
+            normalization_center=self.center,normalization_scale=self.scale)
+        self.assertEqual(out.dtype,torch.bfloat16)
+
+    def test_add_rejects_missing_or_invalid_reference(self):
+        for ref,msg in ((None,'requires add_reference'),([1.0,2.0],'one value per target'),([float('nan')],'finite and positive'),([0.0],'finite and positive')):
+            with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off],'add',1.0,add_reference=ref)
+
+    def test_additive_reference_reads_feature_stats_and_residual_units(self):
+        stats={'max':torch.full((24,),2.0),'p99':torch.full((24,),1.5)};stats['max'][3]=0.0;stats['p99'][3]=float('nan')
+        ckpt={'feature_stats':stats,'normalization':{'center':self.center,'scale':self.scale}}
+        ref,resid=self.runner.additive_reference(self.sae,ckpt,[1,5],'p99')
+        self.assertTrue(torch.equal(ref,torch.tensor([1.5,1.5])))
+        # unit-norm decoder columns and a shared scalar scale: residual move = scale * reference
+        self.assertTrue(torch.allclose(resid,1.5*self.scale[0]*torch.ones(2),atol=1e-5))
+        with self.assertRaisesRegex(ValueError,r'Features \[3\]'):self.runner.additive_reference(self.sae,ckpt,[1,3],'max')
+        with self.assertRaisesRegex(ValueError,'no feature_stats'):self.runner.additive_reference(self.sae,{},[1],'max')
+
+    def test_intervention_step_must_be_branch_step_for_opening_delimiter(self):
+        self.runner.check_intervention_step('opening_delimiter',1)
+        self.runner.check_intervention_step('prompt_last',3)
+        with self.assertRaisesRegex(ValueError,'not the branch step'):self.runner.check_intervention_step('opening_delimiter',2)
+
 if __name__=='__main__':unittest.main()

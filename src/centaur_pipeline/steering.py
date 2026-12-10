@@ -3,13 +3,17 @@ from __future__ import annotations
 import torch
 
 def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_value=None, replacement=None,
-                     normalization_center=None, normalization_scale=None, seed=42):
+                     normalization_center=None, normalization_scale=None, seed=42, add_reference=None):
     """Modify chosen SAE latents and add decoder delta to original activation.
 
     Reconstruction error is preserved by h' = h + D(z' - z), after converting
     normalized SAE coordinates back into residual units with the saved scale.
-    `strength` for amplify/suppress is a multiplicative factor; clamp uses an
-    explicit validation-derived percentile value supplied as `clamp_value`.
+    `strength` for amplify/suppress is a multiplicative factor, so a latent that
+    is 0 in a context (top-k inactive) stays 0. `add` instead sets
+    z'_i = z_i + strength * add_reference_i, where add_reference holds one
+    held-out activation scale per target feature (e.g. its max or p99 from the
+    checkpoint's feature_stats); it moves the residual even where the feature is
+    off. clamp uses an explicit validation-derived value supplied as `clamp_value`.
 
     The SAE math runs in the SAE's own dtype/device (float32 checkpoints) and
     the result is cast back to the activation's dtype (e.g. bf16 Minitaur
@@ -30,6 +34,12 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     if torch.any(ids<0) or torch.any(ids>=z.shape[-1]):raise IndexError("Feature ID is out of bounds")
     if mode=="amplify":znew[:,ids]=z[:,ids]*(1.0+float(strength))
     elif mode=="suppress":znew[:,ids]=z[:,ids]*(1.0-float(strength))
+    elif mode=="add":
+        if add_reference is None:raise ValueError("add requires add_reference (per-feature activation scale)")
+        ref=torch.as_tensor(add_reference,device=z.device,dtype=z.dtype).reshape(-1)
+        if ref.numel()!=ids.numel():raise ValueError("add_reference needs one value per target feature")
+        if not torch.all(torch.isfinite(ref)) or torch.any(ref<=0):raise ValueError("add_reference values must be finite and positive")
+        znew[:,ids]=z[:,ids]+float(strength)*ref
     elif mode in {"ablate","suppress_to_zero"}:znew[:,ids]=0
     elif mode=="clamp_positive":
         if clamp_value is None:raise ValueError("clamp_positive requires a validation-derived clamp_value")
