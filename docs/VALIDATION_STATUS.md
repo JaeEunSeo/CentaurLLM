@@ -1,6 +1,6 @@
 # Validation Status
 
-Last updated: 2026-12-07.
+Last updated: 2026-12-10.
 
 | Validation | Status | Evidence / limitation |
 |---|---|---|
@@ -35,3 +35,88 @@ To retry the data-backed tests, first hydrate/re-download the three Step 5 files
 - Real CPU validation on `outputs/team_handoff_final/context_sae_training_filtered.csv`: 12,490 rows, 47 connected components (sizes min 106, median 297, p90 422.4, max 576); train 11,241 rows / 44 participant groups; validation 1,249 rows / 5 participant groups. Requested and realized validation fraction were both 0.1. Participant-group overlap, each of the three prompt-hash overlaps, missing assignments, and multiply assigned rows were all zero. Repeated execution at seed 42 produced identical indices. The outer SAE Training split membership was unchanged.
 - Added `tests/test_data_split.py`: 5 focused synthetic tests passed. Existing `tests/test_pipeline_synthetic.py`: 12 tests passed. `compileall` passed for the modified implementation, CLI, and new test file. The CLI was additionally exercised with synthetic activations and aligned prompt contexts.
 - Aggregate actual-data evidence is in the local-only `outputs/team_handoff_final/sae_internal_split_validation.json`. No prompt, row ID, activation extraction, SAE training, model download, or Minitaur inference was performed.
+
+
+## Integrated CPU and GPU validation (2026-12-10)
+
+Validated code commit: `deee79fe00936fb233b4a26d7dc91d8ef4faab65`.
+
+The following results supersede the earlier GPU execution status
+for the tested configurations only. Earlier validation records
+are retained for provenance.
+
+### CPU validation
+
+| Test | Result |
+|---|---|
+| Mac mini unit tests | 63/63 PASS |
+| GPU server unit tests | 63/63 PASS |
+| Mac mini mutation tests | 15/15 PASS |
+| GPU server mutation tests | 15/15 PASS |
+| Python compilation and shell syntax checks | PASS |
+
+### Minitaur GPU integration
+
+Hardware: four NVIDIA RTX 3090 GPUs, approximately 24 GB each.
+GPU environment: PyTorch 2.4.1+cu118, Transformers 4.43.3,
+Accelerate 0.33.0, BF16 inference.
+
+| Test | Observed result |
+|---|---|
+| Two-GPU model loading | PASS |
+| Single-GPU vs two-GPU full-prefill smoke test | Restricted branch and sequence probabilities matched |
+| Full vs chunked short-prompt inference | Restricted branch probabilities matched; sequence probability differences observed |
+| Synthetic 31,883-token chunked inference | PASS |
+| Short-prompt activation extraction | Full/chunked activations passed tested numerical tolerances |
+| Long-prompt activation extraction | 7/7 requested layers extracted |
+| Synthetic SAE activation extraction | 64/64 |
+| Internal connected-component split | 58 training / 6 validation; zero tested participant and prompt-hash overlaps |
+| Small SAE training and checkpoint | PASS |
+| Feature Validation baseline | 16/16 |
+| Zero-strength additive steering | 4/4; zero probability delta |
+| Non-zero additive steering | 4/4; non-zero probability change observed in one context |
+| Independent two-GPU pair data sharding | 8 + 8 successful rows |
+| Result merge | 16 unique rows; zero missing or duplicate contexts |
+| Serial vs merged baseline | Maximum tested probability difference 0 |
+| Merged baseline zero-strength steering | 4/4; maximum tested difference 0 |
+
+The small SAE was a technical smoke test rather than a
+scientifically optimized dictionary. The non-zero intervention
+demonstrates that the intervention path can alter model behavior;
+it does not establish a semantic or cognitive interpretation
+of the selected feature.
+
+### Development dataset checks
+
+- Filtered SAE Training: 12,490 contexts.
+- Filtered Feature Discovery: 7,281 contexts.
+- Filtered Feature Validation: 5,792 contexts.
+- Filtered pilot: 358 contexts, consisting of 212 SAE Training
+  and 146 Feature Discovery contexts.
+- All 32 removals from the previous 390-context pilot were
+  accounted for by the recorded development cross-split manifest.
+- Zero context-ID overlap with the checked exclusion manifests
+  in the three final filtered development files.
+- Instruction arm ordering: 7,281/7,281 Feature Discovery
+  and 5,792/5,792 Feature Validation contexts matched.
+- The SAE Training owner separately reported 12,490/12,490
+  matching instruction arm orderings.
+
+These are structural checks against the available manifests,
+not a new independent audit of the entire source corpus.
+
+### Remaining validation before the final experiment
+
+- Final Steering Evaluation instruction arm-order verification.
+- Repeat the eligible actual long-context inference with the
+  final integrated code; an earlier two-GPU run succeeded.
+- Full real-data activation extraction and SAE training.
+- Full execution of the owner-specific experiment runners.
+- Feature discovery, confirmatory validation, and frozen
+  matched-control steering.
+- Integration and validation of the planned follow-up steering
+  and cognitive-model revision.
+- Full behavioral evaluation and cognitive-model fitting.
+
+No full scientific experiment or final held-out inference is
+claimed as completed by this integration validation.
