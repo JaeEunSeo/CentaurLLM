@@ -13,6 +13,14 @@ from pathlib import Path
 import torch
 from choice_probability import first_divergence,sequence_choice_probabilities,restricted_softmax
 from result_storage import RESULT_FIELDS,ResultSink,append_failure
+from model_sharding import (
+    build_two_gpu_device_map,
+    validate_two_gpu_environment,
+    model_input_device,
+    model_output_device,
+    reset_gpu_memory_stats,
+    gpu_memory_report,
+)
 PROJECT_ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(PROJECT_ROOT/'src'))
 from centaur_pipeline.provenance import file_sha256,fingerprint,git_sha,make_run_manifest,write_or_validate_manifest
@@ -81,7 +89,7 @@ def _forward_hidden_last(model,input_ids,past_key_values=None,attention_mask=Non
 def _forward_last(model,input_ids,past_key_values=None,attention_mask=None,position_ids=None):
     """One causal step, materializing vocabulary logits only at the final position."""
     final_hidden,past=_forward_hidden_last(model,input_ids,past_key_values,attention_mask,position_ids)
-    logits=model.lm_head(final_hidden).squeeze(0).float()
+    logits=model.lm_head(final_hidden.to(model.lm_head.weight.device)).squeeze(0).float()
     del final_hidden
     return logits,past
 
@@ -108,7 +116,7 @@ def _prefill_prompt(model,prefix,device,prefill_mode='full',prefill_chunk_size=5
         attention_mask=torch.ones((1,end),dtype=torch.long,device=device)
         final_hidden,past=_forward_hidden_last(model,chunk_ids,past,attention_mask,positions)
         if end==sequence_length:
-            logits=model.lm_head(final_hidden).squeeze(0).float()
+            logits=model.lm_head(final_hidden.to(model.lm_head.weight.device)).squeeze(0).float()
         del final_hidden,chunk_ids,positions,attention_mask
     if logits is None:raise RuntimeError('Prompt prefill produced no logits')
     return logits,past
@@ -170,15 +178,53 @@ def score_choice_pair(model,tokenizer,prompt,candidate_a,candidate_b,device,max_
       'boundary_status':'stable_exact_concatenation','max_input_tokens':effective,
       'prefill_mode':prefill_mode,'prefill_chunk_size':prefill_chunk_size if prefill_mode=='chunked' else None}
 
-def _load_model(model_id,revision,device,dtype,local_files_only,attn):
+def _load_model(model_id,revision,device,dtype,local_files_only,attn,
+                model_sharding='single'):
     try:
-        from transformers import AutoModelForCausalLM,AutoTokenizer
+        from transformers import AutoModelForCausalLM,AutoTokenizer,AutoConfig
     except ImportError as e:
         raise RuntimeError('Transformers is required for actual model loading; synthetic evaluator tests use a tiny PyTorch fixture.') from e
     tok=AutoTokenizer.from_pretrained(model_id,revision=revision,use_fast=True,local_files_only=local_files_only)
-    model=AutoModelForCausalLM.from_pretrained(model_id,revision=revision,torch_dtype=dtype,
-      low_cpu_mem_usage=True,local_files_only=local_files_only,attn_implementation=attn)
-    model.to(device);model.eval()
+    load_kwargs = dict(
+        revision=revision,
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+        local_files_only=local_files_only,
+        attn_implementation=attn,
+    )
+
+    if model_sharding == 'two-gpu':
+        validate_two_gpu_environment(dtype)
+
+        config = AutoConfig.from_pretrained(
+            model_id,
+            revision=revision,
+            local_files_only=local_files_only,
+        )
+
+        if config.model_type != 'llama':
+            raise RuntimeError(
+                'Two-GPU placement currently supports Llama models only.'
+            )
+
+        load_kwargs['device_map'] = build_two_gpu_device_map(
+            config.num_hidden_layers
+        )
+
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, **load_kwargs
+        )
+
+    elif model_sharding == 'single':
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, **load_kwargs
+        )
+        model.to(device)
+
+    else:
+        raise ValueError(f'Unsupported sharding mode: {model_sharding}')
+
+    model.eval()
     for p in model.parameters():p.requires_grad_(False)
     return model,tok
 
@@ -197,13 +243,59 @@ def main():
       help='Prompt prefill implementation; full preserves the original path, chunked bounds transient prefill activations.')
     ap.add_argument('--prefill-chunk-size',type=int,default=512,
       help='Prompt tokens per chunk when --prefill-mode=chunked (default: 512).')
+    ap.add_argument(
+        '--model-sharding',
+        choices=['single', 'two-gpu'],
+        default='single',
+        help='Model placement across one or two CUDA devices.'
+    )
     a=ap.parse_args();device=a.device
+
+    if a.model_sharding == 'two-gpu' and device != 'cuda':
+        raise ValueError(
+            'Two-GPU mode requires --device cuda.'
+        )
     if a.prefill_chunk_size<1:raise ValueError('--prefill-chunk-size must be at least 1')
     if a.num_shards<1 or not 0<=a.shard_index<a.num_shards:raise ValueError('Require 0 <= shard-index < num-shards')
     if device.startswith('cuda') and not torch.cuda.is_available():raise RuntimeError('CUDA requested but torch.cuda.is_available() is false; no model download attempted.')
     if device=='cuda' and not torch.cuda.is_bf16_supported() and a.dtype=='bfloat16':raise RuntimeError('CUDA device does not report BF16 support; explicitly choose --dtype float16 if approved for this run.')
     dtype=torch.bfloat16 if a.dtype=='bfloat16' else torch.float16
-    started=time.time();model,tok=_load_model(a.model_id,a.revision,device,dtype,a.local_files_only,a.attn_implementation)
+    started=time.time();model,tok=_load_model(
+        a.model_id,a.revision,device,dtype,
+        a.local_files_only,a.attn_implementation,
+        model_sharding=a.model_sharding
+    )
+
+    actual_device_map = getattr(model, 'hf_device_map', None)
+
+    if actual_device_map is not None:
+        actual_device_map = {
+            key: str(value)
+            for key, value in actual_device_map.items()
+        }
+
+    input_device = (
+        model_input_device(model)
+        if a.model_sharding == 'two-gpu'
+        else torch.device(device)
+    )
+
+    if a.model_sharding == 'two-gpu':
+        active_gpu_indices = [0, 1]
+    elif device.startswith('cuda'):
+        active_gpu_indices = [
+            input_device.index
+            if input_device.index is not None
+            else torch.cuda.current_device()
+        ]
+    else:
+        active_gpu_indices = []
+
+    print('Input device:', input_device, flush=True)
+    print('Active GPU indices:', active_gpu_indices, flush=True)
+
+    print('Model sharding:', a.model_sharding, flush=True)
+    print('Device map:', actual_device_map, flush=True)
     if a.load_only:
         report={'model_id':a.model_id,'revision':a.revision,'dtype':a.dtype,'device':device,'architecture':model.config.architectures,
           'layers':model.config.num_hidden_layers,'hidden_size':model.config.hidden_size,'context_limit':getattr(model.config,'max_position_embeddings',None),
@@ -224,6 +316,8 @@ def main():
       'attention_implementation':a.attn_implementation,'prompt_variants':variants,'split_filter':a.split,
       'experiment_filter':a.experiment,'limit':a.limit,'shard_index':a.shard_index,'num_shards':a.num_shards,
       'prefill_mode':a.prefill_mode,'prefill_chunk_size':a.prefill_chunk_size if a.prefill_mode=='chunked' else None,
+      'model_sharding':a.model_sharding,
+      'model_device_map':actual_device_map,
       'context_limit':getattr(model.config,'max_position_embeddings',None),'max_input_tokens_policy':'no_truncation_fail',
       'prompt_policy':'candidate boundary requires exact tokenize(prompt+continuation)==tokenize(prompt)+tokenize(continuation)'}
     base_split_pairs=[(rr['unique_prompt_id'],rr.get('split',''),rr.get('participant_group_id',''))
@@ -244,9 +338,12 @@ def main():
       'attention_implementation':a.attn_implementation,'contexts_file':str(a.contexts),'requested_variants':variants,
       'planned_contexts':planned,'context_limit':getattr(model.config,'max_position_embeddings',None),
       'prefill_mode':a.prefill_mode,'prefill_chunk_size':a.prefill_chunk_size if a.prefill_mode=='chunked' else None,
+      'model_sharding':a.model_sharding,
+      'model_device_map':actual_device_map,
       'shard_index':a.shard_index,'num_shards':a.num_shards,'config_fingerprint':manifest['config_fingerprint'],
       'start_utc':datetime.now(timezone.utc).isoformat(),'resume_completed_rows':len(sink.completed),'status':'running'}
     metadata_path.write_text(json.dumps(metadata,indent=2)+'\n',encoding='utf-8')
+    run_gpu_peaks = gpu_memory_report(active_gpu_indices)
     stop=False
     try:
         for n,r in enumerate(iter_selected_rows(a.contexts,a.split,a.experiment,a.shard_index,a.num_shards,a.limit),1):
@@ -255,9 +352,20 @@ def main():
                 if key in sink.completed:continue
                 started_context=time.time()
                 try:
-                    if device.startswith('cuda'):torch.cuda.reset_peak_memory_stats()
-                    scores=score_choice_pair(model,tok,r[VARIANTS[variant]],r['candidate_continuation_arm_a'],r['candidate_continuation_arm_b'],device,model.config.max_position_embeddings,
+                    if active_gpu_indices:
+                        reset_gpu_memory_stats(active_gpu_indices)
+                    scores=score_choice_pair(model,tok,r[VARIANTS[variant]],r['candidate_continuation_arm_a'],r['candidate_continuation_arm_b'],input_device,model.config.max_position_embeddings,
                       prefill_mode=a.prefill_mode,prefill_chunk_size=a.prefill_chunk_size)
+                    context_gpu_peaks = gpu_memory_report(active_gpu_indices)
+
+                    for gpu_name, stats in context_gpu_peaks.items():
+                        previous = run_gpu_peaks.setdefault(gpu_name, {})
+
+                        for metric, value in stats.items():
+                            previous[metric] = max(
+                                previous.get(metric, 0), value
+                            )
+
                     label_a=r['arm_a_original_label'];label_b=r['arm_b_original_label'];human=r['target_human_choice']
                     choose_a=scores['branch_probability_a']>=scores['branch_probability_b']
                     choose_seq_a=scores['sequence_probability_a']>=scores['sequence_probability_b']
@@ -287,7 +395,10 @@ def main():
                       'boundary_status':scores['boundary_status'],'model_id':a.model_id,'model_revision':a.revision,'dtype':a.dtype,'device':device,
                       'attention_implementation':a.attn_implementation,'run_id':run_id,'config_fingerprint':manifest['config_fingerprint'],
                       'dataset_fingerprint':dataset_fingerprint,'split_fingerprint':split_fingerprint,'git_commit_sha':git_sha(PROJECT_ROOT),
-                      'inference_seconds':time.time()-started_context,'peak_rss_bytes':_peak_rss_bytes(),'peak_gpu_memory_bytes':_gpu_memory_bytes(),'inference_status':'ok'}
+                      'inference_seconds':time.time()-started_context,'peak_rss_bytes':_peak_rss_bytes(),'peak_gpu_memory_bytes':max(
+                        (v['peak_allocated_bytes'] for v in context_gpu_peaks.values()),
+                        default=None
+                      ),'inference_status':'ok'}
                     sink.write(row)
                 except Exception as e:
                     append_failure(failed_path,{'unique_prompt_id':r['unique_prompt_id'],'prompt_variant':variant,'error_type':type(e).__name__,
@@ -300,6 +411,18 @@ def main():
             if stop:break
             if n%max(1,a.chunk_size)==0:print(f"processed {n}/{planned} contexts; saved {len(sink.completed)} variant rows",flush=True)
     finally:
+        for gpu_name, stats in gpu_memory_report(active_gpu_indices).items():
+            previous = run_gpu_peaks.setdefault(gpu_name, {})
+            for metric, value in stats.items():
+                previous[metric] = max(previous.get(metric, 0), value)
+
+        metadata['gpu_memory_peaks_by_device'] = run_gpu_peaks
+        metadata['peak_gpu_memory_bytes_definition'] = (
+            'Maximum allocated bytes on any individual active GPU'
+        )
+        metadata['input_device'] = str(input_device)
+        metadata['active_gpu_indices'] = active_gpu_indices
+
         sink.close();metadata['end_utc']=datetime.now(timezone.utc).isoformat();metadata['elapsed_seconds']=time.time()-started
         if metadata['status']=='running':metadata['status']='completed_or_context_failures'
         metadata['completed_variant_rows']=len(sink.completed);metadata['failed_context_log']=str(failed_path)
