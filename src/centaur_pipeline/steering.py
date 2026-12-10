@@ -54,15 +54,25 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
     return x+delta.reshape(orig_shape).to(device=x.device,dtype=orig_dtype)
 
 class SAESteeringHook:
-    def __init__(self,model,layer_index,sae,feature_ids,mode="amplify",strength=0.0,token_index=-1,apply_once=False,**kwargs):
+    """Intervene at `token_index` of the layer output.
+
+    `apply_on_call=None` intervenes on every forward pass. An integer n intervenes
+    only on the n-th (0-based) forward pass inside the context: 0 is the prompt
+    prefill (prompt_last position), 1 is the first cached step, which in
+    score_choice_pair is the shared ` <<` opening-delimiter token.
+    """
+    def __init__(self,model,layer_index,sae,feature_ids,mode="amplify",strength=0.0,token_index=-1,apply_on_call=None,**kwargs):
+        if apply_on_call is not None and apply_on_call<0:raise ValueError("apply_on_call must be None or >= 0")
         self.model=model;self.layer_index=layer_index;self.sae=sae;self.feature_ids=feature_ids
-        self.mode=mode;self.strength=strength;self.token_index=token_index;self.apply_once=apply_once;self.applied=False;self.kwargs=kwargs;self.handle=None
+        self.mode=mode;self.strength=strength;self.token_index=token_index;self.apply_on_call=apply_on_call
+        self.calls=0;self.applied=False;self.kwargs=kwargs;self.handle=None
     def __enter__(self):
         blocks=getattr(getattr(self.model,"model",None),"layers",None)
         if blocks is None:raise TypeError("Model must expose model.model.layers")
         if not 0<=self.layer_index<len(blocks):raise IndexError("layer_index out of range")
         def hook(_module,_inputs,output):
-            if self.apply_once and self.applied:return output
+            call=self.calls;self.calls+=1
+            if self.apply_on_call is not None and call!=self.apply_on_call:return output
             hidden=output[0] if isinstance(output,tuple) else output
             idx=self.token_index if self.token_index>=0 else hidden.shape[1]+self.token_index
             if not 0<=idx<hidden.shape[1]:raise IndexError("token_index out of range for this forward pass")
