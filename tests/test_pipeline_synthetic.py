@@ -280,19 +280,78 @@ class StatisticalAndManifestTests(unittest.TestCase):
         r=bootstrap_mean_ci([0.1,0.2,0.3,0.4],['a','a','b','b'],n_boot=100,seed=2)
         self.assertLessEqual(r['ci_low'],r['mean']);self.assertGreaterEqual(r['ci_high'],r['mean'])
         q=benjamini_hochberg([.001,.02,.5]);self.assertTrue(np.all((q>=0)&(q<=1)))
-    def test_discovery_uses_validated_splits_and_cluster_intervals(self):
+    def _c06_meta(self,n_groups=16,per=6,seed=0):
         import pandas as pd
+        rng=np.random.default_rng(seed);rows=[]
+        for split,prefix in (('Feature Discovery','d'),('Feature Validation','v')):
+            for gi in range(n_groups):
+                for h in (1,6):
+                    for cond in ('Unequal Information','Equal Information'):
+                        for _ in range(per):
+                            rows.append({'split':split,'participant_group_id':f'{prefix}{gi}','horizon':h,'information_condition':cond,
+                              'experiment_id':'e1','prompt_token_length':float(rng.integers(500,900)),
+                              'reward_mean_difference':float(rng.normal()),'arm_a_original_label':'F','arm_b_original_label':'J',
+                              'more_informative_arm':(str(rng.choice(['F','J'])) if cond=='Unequal Information' else '')})
+        return pd.DataFrame(rows),rng
+    def test_discovery_rejects_bad_inputs(self):
         from centaur_pipeline.discovery import discover_feature_associations
-        x=np.linspace(-2,2,60);y=x+np.sin(x)*.05
-        meta=pd.DataFrame({'split':['Feature Discovery']*30+['Feature Validation']*30,
-          'y':np.r_[y[:30],y[30:]],'participant_group_id':[f'p{i//3}' for i in range(30)]*2})
-        out=discover_feature_associations(np.r_[x[:30],x[30:]][:,None],meta,
-          outcomes=('y',),nuisance=(),n_boot=80,seed=4)
-        self.assertEqual(len(out),1);self.assertTrue(out[0]['discovery_candidate'])
-        self.assertLess(out[0]['discovery_cluster_bootstrap_ci_low'],out[0]['discovery_r'])
-        self.assertGreater(out[0]['discovery_cluster_bootstrap_ci_high'],out[0]['discovery_r'])
+        meta,rng=self._c06_meta(n_groups=3,per=2);n=len(meta)
+        meta['more_informative_arm_choice_probability']=rng.normal(size=n)
+        with self.assertRaisesRegex(ValueError,'Missing outcome columns'):      # C-04
+            discover_feature_associations(np.ones((n,1)),meta)
+        meta['lower_observed_mean_arm_choice_probability']=rng.normal(size=n)
+        with self.assertRaisesRegex(ValueError,'participant_group_id'):         # 그룹 없이 행 단위 검정 금지
+            discover_feature_associations(np.ones((n,1)),meta.drop(columns='participant_group_id'))
+        with self.assertRaises(TypeError):                                       # 예전 tuple 형식 금지
+            discover_feature_associations(np.ones((n,1)),meta,outcomes=('more_informative_arm_choice_probability',))
         meta.loc[0,'split']='Final Steering Evaluation'
-        with self.assertRaises(ValueError):discover_feature_associations(np.ones((60,1)),meta,outcomes=('y',),nuisance=())
+        with self.assertRaises(ValueError):discover_feature_associations(np.ones((n,1)),meta)
+    def test_add_delta_r_signs(self):
+        import pandas as pd
+        from centaur_pipeline.discovery import add_delta_r
+        m=add_delta_r(pd.DataFrame({'reward_mean_difference':[2.,2.,-3.],'more_informative_arm':['F','J',''],
+                                    'arm_a_original_label':['F','F','F']}))
+        np.testing.assert_allclose(m['directed_delta_r'].to_numpy(),[2.,-2.,np.nan])   # 덜 본 arm − 많이 본 arm
+        np.testing.assert_allclose(m['random_delta_r'].to_numpy(),[-2.,-2.,-3.])       # −|rmd|
+    def test_discovery_c06_horizon_split_bh_difference_and_validation(self):
+        from centaur_pipeline.discovery import discover_feature_associations
+        meta,rng=self._c06_meta();n=len(meta)
+        f=rng.normal(size=(n,5));h6=(meta['horizon']==6).to_numpy();h1=~h6
+        disc=(meta['split']=='Feature Discovery').to_numpy();unequal=(meta['information_condition']=='Unequal Information').to_numpy()
+        y=(.8*f[:,0]*h6                                  # f0: H6에서만 → 후보, validation 통과
+           +.8*f[:,1]                                    # f1: 두 horizon 모두 → BH는 통과, 차이 조건에서 탈락
+           +.8*f[:,2]*np.where(disc,h6,h1)               # f2: validation에서 H1로 뒤집힘 → validation 탈락
+           +rng.normal(scale=.5,size=n))                 # f3, f4: 잡음
+        meta['more_informative_arm_choice_probability']=np.where(unequal,y,np.nan)
+        meta['lower_observed_mean_arm_choice_probability']=rng.normal(size=n)
+        out=discover_feature_associations(f,meta,n_boot=200)
+        self.assertEqual(len(out),5*2);self.assertEqual({r['outcome'] for r in out},{'directed','random'})  # horizon은 outcome 아님
+        d={r['feature_id']:r for r in out if r['outcome']=='directed'}
+        self.assertTrue(d[0]['discovery_candidate']);self.assertGreater(d[0]['discovery_delta_ci_low'],0)
+        self.assertTrue(d[0]['validation_passed'])
+        self.assertTrue(d[1]['discovery_bh_passed']);self.assertFalse(d[1]['discovery_candidate'])
+        self.assertNotIn('validation_r_h6',d[1])                                   # 후보 아니면 validation 계산 안 함
+        self.assertTrue(d[2]['discovery_candidate']);self.assertFalse(d[2]['validation_passed'])
+        for k in (3,4):self.assertFalse(d[k]['discovery_bh_passed']);self.assertNotIn('discovery_delta_ci_low',d[k])
+        self.assertEqual(d[0]['discovery_n_h6'],16*6);self.assertEqual(d[0]['discovery_groups_h6'],16)   # [1,3]·H6·discovery 행만
+        rnd=next(r for r in out if r['outcome']=='random')
+        self.assertEqual(rnd['discovery_n_h6'],16*6)
+    def test_cluster_robust_p_accounts_for_within_group_correlation(self):
+        from scipy.stats import pearsonr
+        from centaur_pipeline.discovery import _cluster_robust_corr
+        rng=np.random.default_rng(1);G,per=12,40;g=np.repeat(np.arange(G),per)
+        shared=rng.normal(size=G)
+        x=shared[g]+rng.normal(scale=.3,size=G*per)
+        y=.3*shared[g]+rng.normal(size=G)[g]+rng.normal(size=G*per)
+        r,p,n_groups=_cluster_robust_corr((x-x.mean())[:,None],y-y.mean(),g.astype(str))
+        self.assertEqual(n_groups,G)
+        self.assertAlmostEqual(float(r[0]),float(pearsonr(x,y).statistic),places=10)
+        self.assertGreater(float(p[0]),float(pearsonr(x,y).pvalue)*100)
+        with self.assertRaises(ValueError):_cluster_robust_corr(x[:,None],y,np.array(['a']*len(y)))
+    def test_holm_adjustment(self):
+        from centaur_pipeline.discovery import holm
+        np.testing.assert_allclose(holm([.01,.04,.03,.005]),[.03,.06,.06,.02])
+        self.assertEqual(len(holm([])),0)
     def test_paired_behavior_summary_requires_final_split_and_keeps_proxy_note(self):
         from centaur_pipeline.behavior import summarize_paired_rows
         row={'split':'Final Steering Evaluation','participant_group_id':'p1','human_choice':'A',
