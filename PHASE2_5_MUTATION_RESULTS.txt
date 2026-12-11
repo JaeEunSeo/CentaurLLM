@@ -1,0 +1,69 @@
+# Phase 2.5 Mutation Results
+
+Environment: `centaur-integration`
+Command: `python tests/mutation_check.py`
+Exit code: 0
+Result: PASS, 22/22 mutants killed; unmutated baseline suite passed. Mutants were applied only in temporary repository copies.
+
+## Mutants exercised
+
+- `cog-no-finite-check`
+- `cog-expected-nan-allowed`
+- `cog-alpha-always-identifiable`
+- `cog-unfitted-bias-as-zero`
+- `cog-no-all-zero-guard`
+- `cog-unidentified-alpha-as-zero`
+- `controls-frozen-fingerprint-skipped`
+- `steering-frozen-fingerprint-skipped`
+- `steering-controls-fingerprint-skipped`
+- `controls-target-rank-not-reported`
+- `label-reversed-order-accepted`
+- `final-freeze-requirement-skipped`
+- `bootstrap-incomplete-cluster-allowed`
+- `fit-nonfinite-parsed`
+- `fit-no-missing-column-check`
+- `fit-no-label-check`
+- `fit-errors-ignored`
+- `fit-info-sign-flipped`
+- `fit-no-target-choice-fallback`
+- `steer-no-cast-to-sae-dtype`
+- `steer-delta-not-cast-back`
+- `steer-reconstruction-not-cast-back`
+
+## Actual stdout
+
+```text
+baseline (unmutated): PASS (5.4s)
+  killed   cog-no-finite-check (4.4s): NaN/inf covariates accepted
+  killed   cog-expected-nan-allowed (4.5s): NaN expected probabilities accepted
+  killed   cog-alpha-always-identifiable (3.8s): information bonus fitted when its covariate is fully confounded
+  killed   cog-unfitted-bias-as-zero (4.2s): first_label_bias reported as 0.0 when it was not fitted
+  killed   cog-no-all-zero-guard (6.3s): all-zero degenerate design is mislabeled as a fitted parameter model
+  killed   cog-unidentified-alpha-as-zero (4.5s): unidentifiable alpha reported as 0.0
+  killed   controls-frozen-fingerprint-skipped (4.9s): tampered frozen discovery metadata accepted
+  killed   steering-frozen-fingerprint-skipped (4.6s): tampered frozen targets accepted by steering
+  killed   steering-controls-fingerprint-skipped (4.4s): tampered matched-control set accepted
+  killed   controls-target-rank-not-reported (4.4s): matched-control analysis omits the target's descriptive rank
+  killed   label-reversed-order-accepted (4.6s): reversed prompt labels are treated as arm-A-first
+  killed   final-freeze-requirement-skipped (4.5s): Final can run without its frozen discovery/validation decision
+  killed   bootstrap-incomplete-cluster-allowed (4.4s): participant clusters missing one horizon are accepted
+  killed   fit-nonfinite-parsed (4.2s): 'nan'/'inf' strings accepted as covariates
+  killed   fit-no-missing-column-check (3.8s): missing covariate columns not reported
+  killed   fit-no-label-check (4.4s): human choice matching neither arm silently coded as B
+  killed   fit-errors-ignored (932.6s): invalid rows silently dropped
+  killed   fit-info-sign-flipped (3.9s): n_A-n_B converted with the wrong sign
+  killed   fit-no-target-choice-fallback (3.4s): contexts CSV (target_human_choice) rejected
+  killed   steer-no-cast-to-sae-dtype (4.4s): bf16 activations fed into a float32 SAE
+  killed   steer-delta-not-cast-back (4.7s): steered hidden state silently promoted to float32
+  killed   steer-reconstruction-not-cast-back (4.3s): reconstruction_only returns float32
+
+22/22 mutants killed
+```
+
+## Actual stderr
+
+```text
+
+```
+
+The `fit-errors-ignored` mutant took 932.6 seconds because it allowed invalid rows through the synthetic CLI path; it was killed. No production data was involved.

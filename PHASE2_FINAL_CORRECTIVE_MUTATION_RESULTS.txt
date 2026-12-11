@@ -1,0 +1,12 @@
+CentaurLLM Final Pre-Merge Corrective Patch — Mutation Results
+Branch: review/pr11-pr12-integration
+Starting HEAD: 3601830319364e529f03491dc054083e7ebc19e9
+Source commit: d3055fb731bc69035e2765a9c13b4de4d30c8aaf
+Environment: centaur-integration
+
+Command: python tests/mutation_check.py
+Unmutated baseline suite: PASS (5.2 seconds).
+Mutants killed: 22/22.
+Mutants survived/stale: 0.
+
+The mutation suite covers the existing Wilson fit guards, steering dtype behavior, provenance and freeze checks, matched-control reporting, participant bootstrap validation, and label-order protections. It does not constitute GPU validation.

@@ -5,6 +5,7 @@ import numpy as np
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
+sys.path.insert(0,str(ROOT))
 sys.path.insert(0,str(ROOT/'artifacts/minitaur_baseline'))
 try: import torch
 except ImportError: torch=None
@@ -12,7 +13,7 @@ except ImportError: torch=None
 from centaur_pipeline.cognitive import choice_probability,fit_wilson_model,recover_parameters
 from centaur_pipeline.behavior import paired_intervention_summary
 from centaur_pipeline.discovery import benjamini_hochberg
-from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest,write_or_validate_run_lock
+from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest,write_or_validate_run_lock,fingerprint
 from result_storage import merge_result_shards
 
 @unittest.skipIf(torch is None,"PyTorch is not installed; synthetic model integration needs CPU PyTorch")
@@ -432,7 +433,8 @@ class StatisticalAndManifestTests(unittest.TestCase):
         self.assertTrue(result['fit']['success'])
         self.assertLess(abs(result['fit']['alpha_information_bonus']-result['true']['alpha']),1.5)
         self.assertLess(abs(result['fit']['sigma_decision_noise_scale']-result['true']['sigma']),2.5)
-        p=choice_probability(np.array([0,0]),np.array([1,-1]),np.array([0,0]),2,0,1)
+        self.assertLess(abs(result['fit']['first_label_bias']-result['true']['first_label_bias']),1.5)
+        p=choice_probability(np.array([0,0]),np.array([1,-1]),2,0,1)
         self.assertGreater(p[0],p[1])
     def test_manifest_mismatch_refuses_resume(self):
         with tempfile.TemporaryDirectory() as d:
@@ -636,22 +638,64 @@ class StatisticalAndManifestTests(unittest.TestCase):
 class WilsonFitValidationTests(unittest.TestCase):
     def test_equal_information_group_reports_alpha_as_not_identifiable(self):
         rng=np.random.default_rng(3);x=rng.choice([-8,-4,4,8],60).astype(float);y=(x>0).astype(float)
-        fit=fit_wilson_model(x,np.zeros(60),np.zeros(60),y)
+        fit=fit_wilson_model(x,np.zeros(60),y)
         self.assertIsNone(fit['alpha_information_bonus']);self.assertFalse(fit['alpha_identifiable'])
-        self.assertIsNone(fit['side_bias']);self.assertFalse(fit['side_bias_identifiable'])
+        self.assertTrue(fit['first_label_bias_fitted']);self.assertIsNotNone(fit['first_label_bias'])
+        off=fit_wilson_model(x,np.zeros(60),y,fit_first_label_bias=False)
+        self.assertIsNone(off['first_label_bias']);self.assertFalse(off['first_label_bias_fitted'])
         self.assertGreater(fit['sigma_decision_noise_scale'],0)
-    def test_non_finite_or_all_zero_covariates_are_rejected(self):
+    def test_non_finite_covariates_are_rejected_and_degenerate_design_is_reported(self):
         y=np.array([1.,0.,1.,0.])
-        with self.assertRaises(ValueError):fit_wilson_model([1.,np.nan,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y)
-        with self.assertRaises(ValueError):fit_wilson_model([0.]*4,[0.]*4,[0.]*4,y)
-        with self.assertRaises(ValueError):fit_wilson_model([1.,-1.,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y,expected_probabilities=[.5,np.nan,.5,.5])
+        with self.assertRaisesRegex(ValueError,'mean_difference contains missing or non-finite values'):
+            fit_wilson_model([1.,np.nan,2.,3.],[1.,-1.,1.,-1.],y)
+        fit=fit_wilson_model([0.]*4,[0.]*4,y)
+        self.assertEqual(fit['identifiability_mode'],'reduced_composite')
+        self.assertIsNone(fit['first_label_bias']);self.assertIsNone(fit['sigma_decision_noise_scale'])
+        self.assertIsNotNone(fit['composite_intercept_over_sigma'])
+        fixed=fit_wilson_model([0.]*4,[0.]*4,y,fit_first_label_bias=False)
+        self.assertEqual(fixed['fit_status'],'fixed_predictor')
+        self.assertIsNone(fixed['alpha_information_bonus']);self.assertFalse(fixed['sigma_identifiable'])
 
-    def run_fit_script(self,rows,*extra):
+    def test_information_bonus_requires_independent_covariate_variation(self):
+        x=np.tile(np.array([-2.,-1.,1.,2.]),30);info=x.copy()
+        y=(x>0).astype(float)
+        fit=fit_wilson_model(x,info,y)
+        self.assertFalse(fit['alpha_identifiable'])
+        self.assertIsNone(fit['alpha_information_bonus'])
+        self.assertTrue(fit['first_label_bias_identifiable'])
+        degenerate=fit_wilson_model(np.full(12,2.),np.tile([-1.,1.],6),np.tile([0.,1.],6))
+        self.assertEqual(degenerate['fit_status'],'reduced_composite')
+        self.assertIsNone(degenerate['sigma_decision_noise_scale'])
+        self.assertIsNotNone(degenerate['alpha_over_sigma'])
+        anchored=fit_wilson_model(np.full(12,2.),np.tile([-1.,1.],6),np.tile([0.,1.],6),fit_first_label_bias=False)
+        self.assertEqual(anchored['identifiability_mode'],'full_scale')
+        self.assertTrue(anchored['sigma_identifiable'])
+        with self.assertRaisesRegex(ValueError,'expected probabilities must align, be finite'):
+            fit_wilson_model([1.,-1.,2.,3.],[1.,-1.,1.,-1.],[1.,0.,1.,0.],expected_probabilities=[.5,np.nan,.5,.5])
+
+    def run_fit_script(self,rows,*extra,prompt_overrides=None):
         with tempfile.TemporaryDirectory() as td:
             d=Path(td);src=d/'rows.csv';out=d/'fit.json'
+            contexts=d/'contexts.csv';label_report=d/'label-order.json'
+            rows=[{**r,'split':r.get('split','SAE Training')} for r in rows]
+            context_rows=[]
+            for r in rows:
+                label_a=r.get('arm_a_original_label','A');label_b=r.get('arm_b_original_label','B')
+                context_rows.append({'unique_prompt_id':r.get('unique_prompt_id'),
+                    'split':r.get('split','SAE Training'),
+                    'full_prefix_prompt':(prompt_overrides or {}).get(r.get('unique_prompt_id'),
+                        f'The arms are labeled {label_a} and {label_b}.\nGame 1. There are 1 trials in this game.\nYou press') ,
+                    'arm_a_original_label':label_a,'arm_b_original_label':label_b})
             with src.open('w',newline='',encoding='utf-8') as f:
                 w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
-            res=subprocess.run([sys.executable,str(ROOT/'scripts/fit_wilson_model.py'),'--input',str(src),'--output',str(out),*extra],capture_output=True,text=True)
+            with contexts.open('w',newline='',encoding='utf-8') as f:
+                w=csv.DictWriter(f,fieldnames=list(context_rows[0]));w.writeheader();w.writerows(context_rows)
+            from scripts.validate_arm_label_order import validate_contexts
+            report=validate_contexts(contexts,'SAE Training');report['report_fingerprint']=fingerprint(report)
+            label_report.write_text(json.dumps(report))
+            args=[sys.executable,str(ROOT/'scripts/fit_wilson_model.py'),'--input',str(src),'--output',str(out),
+                  '--contexts',str(contexts),'--label-order-report',str(label_report),'--split','SAE Training',*extra]
+            res=subprocess.run(args,capture_output=True,text=True)
             return res,(json.loads(out.read_text()) if out.exists() else None)
     def synthetic_rows(self):
         rng=np.random.default_rng(11);rows=[]
@@ -669,9 +713,50 @@ class WilsonFitValidationTests(unittest.TestCase):
         self.assertIsNone(by_cond['[2,2]']['fit']['alpha_information_bonus'])
         # True bonus is +3 toward the arm with fewer samples; guards the n_A-n_B sign conversion.
         self.assertGreater(by_cond['[1,3]']['fit']['alpha_information_bonus'],0)
-        self.assertFalse(data['side_difference_present']);self.assertIsNone(by_cond['[1,3]']['fit']['side_bias'])
+        # Default B = bias toward arm A (first-named label); no bias was simulated.
+        self.assertEqual(data['bias_term'],'first_label');self.assertLess(abs(by_cond['[1,3]']['fit']['first_label_bias']),1.5)
         res,data=self.run_fit_script(self.synthetic_rows(),'--target','expected')
         self.assertEqual(res.returncode,0,res.stderr)
+        res,data=self.run_fit_script(self.synthetic_rows(),'--bias-term','none')
+        self.assertIsNone(data['fits'][0]['fit']['first_label_bias']);self.assertIn('not fitted',data['fits'][0]['notes'][-1])
+        res,data=self.run_fit_script(self.synthetic_rows(),'--bias-term','side_column')
+        self.assertNotEqual(res.returncode,0)          # the side option was removed: transcripts have no side position
+    def test_first_label_bias_is_recovered(self):
+        rng=np.random.default_rng(5);rows=[]
+        for i in range(1500):
+            dr=float(rng.choice([-8,-4,4,8]));di=float(rng.choice([-2,2]))
+            p=1/(1+math.exp(-(dr-3*(di/2)+4)/5))          # +4 points toward arm A
+            rows.append({'unique_prompt_id':f'p{i}','participant_group_id':'g1','horizon':'6','information_condition':'[1,3]',
+                         'reward_mean_difference':str(dr),'information_difference':str(di),'target_human_choice':'A' if rng.random()<p else 'B',
+                         'arm_a_original_label':'A','arm_b_original_label':'B'})
+        res,data=self.run_fit_script(rows)
+        self.assertEqual(res.returncode,0,res.stderr)
+        self.assertTrue(2<data['fits'][0]['fit']['first_label_bias']<6)
+    def test_first_label_bias_requires_matching_structural_prompt_order(self):
+        rows=self.synthetic_rows()[:8]
+        res,data=self.run_fit_script(rows,prompt_overrides={
+            'p0':'The arms are labeled B and A.\nGame 1. Choose.'})
+        self.assertNotEqual(res.returncode,0)
+        self.assertIn('Label-order report',res.stderr)
+        self.assertIsNone(data)
+    def test_non_ab_arm_labels_are_supported_when_prompt_order_matches(self):
+        rows=self.synthetic_rows()[:24]
+        for row in rows:
+            row['arm_a_original_label']='F';row['arm_b_original_label']='J'
+            row['target_human_choice']='F' if row['target_human_choice']=='A' else 'J'
+        res,data=self.run_fit_script(rows)
+        self.assertEqual(res.returncode,0,res.stderr)
+        self.assertEqual(data['label_order_validation']['status'],'PASS')
+        self.assertEqual(data['label_order_validation']['fit_rows_checked'],len(rows))
+    def test_optimizer_failure_is_distinct_from_unidentifiability(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        failed=SimpleNamespace(success=False,x=np.array([0.,0.,0.]),fun=4.0,message='synthetic failure')
+        with patch('centaur_pipeline.cognitive.minimize',return_value=failed):
+            result=fit_wilson_model([-2.,-1.,1.,2.],[-1.,1.,-1.,1.],[0.,1.,0.,1.])
+        self.assertEqual(result['fit_status'],'optimizer_failed')
+        self.assertFalse(result['optimizer_success'])
+        self.assertTrue(result['alpha_identifiable'])
     def test_fit_script_rejects_missing_columns_and_values(self):
         rows=self.synthetic_rows()
         res,data=self.run_fit_script([{k:v for k,v in r.items() if k!='reward_mean_difference'} for r in rows])

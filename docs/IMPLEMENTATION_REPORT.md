@@ -19,7 +19,7 @@ No Minitaur model weights were downloaded or loaded in this implementation sessi
 
 - Existing split has reported experiment imbalance; decide whether to use experiment-balanced sampling for SAE fitting before training while preserving participant groups and final evaluation.
 - Feature discovery uses simple linear nuisance residualization and Pearson correlation; preregister outcome families and validation correction before substantive inference.
-- Wilson model's side-position coding must be validated from source transcript before fitting or interpreting side bias.
+- Transcripts have no side position, so the Wilson model fits `first_label_bias` (bias toward arm A, the label named first in the instructions) instead of a side bias. Arm A is the first-named label in every row of SAE Training (12,490), Feature Discovery (7,281) and Feature Validation (5,792), with no missing, ambiguous or mismatched rows; Final Steering Evaluation is checked separately before the main run.
 - The token-level hook has synthetic/tiny-model coverage requirements and needs a matching frozen SAE checkpoint for a GPU smoke run.
 - Checkpoint file loading uses PyTorch serialization and assumes trusted local artifacts.
 
