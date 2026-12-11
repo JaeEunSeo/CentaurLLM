@@ -191,8 +191,8 @@ No tests were skipped in the final `unittest discover` run. No GPU, Final holdou
 
 The regression suite was rerun after the source commit from clean HEAD `0f438cfd416dc59af4243c71bf64b0aec87976f8`. The worktree was clean immediately before and after the run.
 
-Command: `python -m unittest discover -s tests -v`  
-Exit code: 0  
+Command: `python -m unittest discover -s tests -v`
+Exit code: 0
 Result: PASS, 108 tests; no skips, errors, or failures (4.081 s).
 
 ### Actual stdout
