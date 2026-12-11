@@ -25,6 +25,9 @@ from result_storage import RESULT_FIELDS, ResultSink
 
 
 FINAL_SPLIT = "Final Steering Evaluation"
+# Random-direction control j uses seed DIRECTION_SEED_BASE + j (fixed, recorded in the manifest).
+DIRECTION_SEED_BASE = 10_000
+N_DIRECTION_CONTROLS = 19
 # Feature Validation is allowed for selection-time measurements (e.g. SAE splice-in
 # KL/CE, strength choice) so they never touch the final held-out split.
 STEERING_SPLITS = (FINAL_SPLIT, "Feature Validation")
@@ -42,10 +45,11 @@ def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit
 
 
 def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
-    """Per-feature scale for --mode add, from feature_stats over SAE Training.
+    """Per-feature activation scale for --mode add and clamp_floor, from the checkpoint's
+    feature_stats (computed over the whole outer SAE Training split).
 
     Returns (reference latent values, residual L2 norm moved per unit strength for each
-    feature). Refuses features that never fired on the SAE Training split.
+    feature). Refuses features that never fired on the SAE Training rows.
     """
     stats = checkpoint.get("feature_stats")
     if not stats or statistic not in stats:
@@ -60,6 +64,96 @@ def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
     columns = sae.decoder.weight.detach().float().cpu()[:, ids]            # [input_dim, n_features]
     residual_per_unit = ref * (scale[:, None] * columns).norm(dim=0)
     return ref, residual_per_unit
+
+
+def clamp_floor(sae, checkpoint, feature_ids, strength, statistic="max", clamp_value=None):
+    """Latent floor c for clamp_floor (z' = max(z, c)) and its record for the manifest.
+
+    Default: c_i = strength * feature_stats[statistic]_i, so strength k means "at least k x max".
+    `clamp_value` instead gives one absolute floor for every feature; then strength must be 0.
+    """
+    if clamp_value is not None:
+        if strength != 0:
+            raise ValueError("Give either --strength (multiple of --strength-reference) or --clamp-value, not both")
+        if not math.isfinite(clamp_value):
+            raise ValueError("--clamp-value must be finite")
+        return float(clamp_value), {"clamp_value_source": "absolute", "clamp_latent_value": [float(clamp_value)] * len(feature_ids)}
+    if not math.isfinite(strength) or strength < 0:
+        raise ValueError("clamp_floor strength must be a finite multiple >= 0 of the reference")
+    ref, _ = additive_reference(sae, checkpoint, feature_ids, statistic)
+    floor = strength * ref
+    return floor, {"clamp_value_source": "strength_x_reference", "strength_reference": statistic,
+                   "clamp_latent_value": floor.tolist()}
+
+
+def resolve_control_run(controls, target_feats, control_index, checkpoint_sha256):
+    """Features to steer for feature-control run `control_index` from a select_matched_controls.py file.
+
+    The file must have been built for exactly these targets and this SAE checkpoint, so a
+    control run can never be paired with the wrong target. Returns (features, run_info entries).
+    """
+    if controls.get("target_feature_ids") != list(target_feats):
+        raise ValueError(f"Controls file targets {controls.get('target_feature_ids')} differ from --features {list(target_feats)}")
+    if controls.get("sae_checkpoint_sha256") != checkpoint_sha256:
+        raise ValueError("Controls file was built from a different SAE checkpoint")
+    sets = controls.get("control_sets") or []
+    if not 0 <= control_index < len(sets):
+        raise ValueError(f"--control-index must be in [0, {len(sets) - 1}]")
+    feats = [int(f) for f in sets[control_index]]
+    if len(feats) != len(target_feats) or set(feats) & set(target_feats):
+        raise ValueError("Control set must have one non-target feature per target")
+    return feats, {"run_role": "feature_control", "control_index": control_index,
+                   "control_targets": list(target_feats), "controls_fingerprint": controls.get("controls_fingerprint")}
+
+
+def targets_from_frozen(frozen, outcome, requested=()):
+    """Target feature IDs for `outcome` from C's frozen discovery file (only validated features).
+
+    With `requested`, those IDs are used but each must be a validated feature of the outcome.
+    Returns (feature IDs, manifest entries with the expected direction of each feature).
+    """
+    by_outcome = frozen.get("feature_ids_by_outcome") or {}
+    if outcome not in by_outcome:
+        raise ValueError(f"Frozen file has no outcome {outcome!r}; has {sorted(by_outcome)}")
+    value = by_outcome[outcome]
+    validated = [int(x) for x in value.split(",") if x.strip()] if isinstance(value, str) else [int(x) for x in value]
+    feats = list(requested) if requested else validated
+    if not feats:
+        raise ValueError(f"No validated {outcome} features in the frozen file; nothing to steer")
+    extra = [f for f in feats if f not in validated]
+    if extra:
+        raise ValueError(f"Features {extra} are not validated {outcome} features in the frozen file")
+    directions = {int(f["feature_id"]): int(f["expected_direction"]) for f in frozen.get("features", [])
+                  if f.get("outcome") == outcome}
+    return feats, {"frozen_outcome": outcome, "expected_direction": {str(f): directions.get(f) for f in feats},
+                   "frozen_fingerprint": frozen.get("frozen_fingerprint")}
+
+
+def zero_strength_is_neutral_run(mode, strength, clamp_value=None):
+    """True if this run must reproduce the matched baseline exactly (checked row by row).
+
+    At strength 0, amplify/suppress/add leave the latents unchanged, and clamp_floor raises them to
+    max(z, 0 x reference) = z (SAE latents are >= 0). A clamp_floor run with an absolute
+    --clamp-value is not neutral. Feature and random-direction controls use the target's mode and
+    strength, so the same rule covers them.
+    """
+    if strength != 0:
+        return False
+    if mode == "clamp_floor":
+        return clamp_value is None
+    return mode in {"amplify", "suppress", "add"}
+
+
+def resolve_direction_control(target_mode, control_index, target_feats):
+    """Hook settings for random-direction control `control_index` of a target run (C-03)."""
+    if target_mode == "reconstruction_only":
+        raise ValueError("reconstruction_only has no target change to match")
+    if not 0 <= control_index < N_DIRECTION_CONTROLS:
+        raise ValueError(f"--direction-control-index must be in [0, {N_DIRECTION_CONTROLS - 1}]")
+    seed = DIRECTION_SEED_BASE + control_index
+    return ({"target_mode": target_mode, "direction_seed": seed},
+            {"run_role": "direction_control", "control_index": control_index, "control_targets": list(target_feats),
+             "direction_seed": seed, "direction_rule": "seeded unit direction, per-row L2 norm equal to the target change"})
 
 
 def check_intervention_step(token_position, branch_index):
@@ -131,22 +225,30 @@ def main():
                    help="Completed baseline CSV for the same contexts and variant")
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--layer", required=True, type=int)
-    p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only)")
+    p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only); "
+                   "with --frozen, a subset of the validated features")
+    p.add_argument("--frozen", type=Path, help="C's frozen discovery JSON; targets come from feature_ids_by_outcome[--outcome]")
+    p.add_argument("--outcome", choices=["directed", "random"], help="which frozen outcome's features to steer (with --frozen)")
     p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
-    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature",
+    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_floor",
                                        "reconstruction_only", "add"], required=True,
                    help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
     p.add_argument("--strength", type=float, default=0.0,
-                   help="amplify/suppress: multiplicative factor; add: multiple of --strength-reference")
+                   help="amplify/suppress: multiplicative factor; add/clamp_floor: multiple k of --strength-reference")
     p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default="max",
-                   help="add mode: per-feature activation scale from the checkpoint's feature_stats")
+                   help="add/clamp_floor: per-feature activation scale from the checkpoint's feature_stats")
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
     p.add_argument("--split", choices=STEERING_SPLITS, default=FINAL_SPLIT,
                    help="Feature Validation for selection-time checks; Final Steering Evaluation only for frozen settings")
-    p.add_argument("--clamp-value", type=float)
+    p.add_argument("--clamp-value", type=float,
+                   help="clamp_floor only: one absolute latent floor for all features, instead of --strength x reference")
+    p.add_argument("--controls", type=Path, help="select_matched_controls.py output; run a matched feature control instead of the targets")
+    p.add_argument("--control-index", type=int, help="which control set (0..n-1) to run with --controls")
+    p.add_argument("--direction-control-index", type=int,
+                   help="run random-direction control j (0..18): same per-row residual change size as the target run")
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
     p.add_argument("--model-sharding", choices=["single", "two-gpu"], default="single")
@@ -167,11 +269,25 @@ def main():
     if a.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no model download attempted")
     feats = [int(v) for v in a.features.split(",") if v.strip()]
+    frozen_info = {}
+    if (a.frozen is None) != (a.outcome is None):
+        raise ValueError("--frozen and --outcome must be given together")
+    if a.frozen is not None:
+        if a.mode == "reconstruction_only":
+            raise ValueError("reconstruction_only takes no target features")
+        feats, frozen_info = targets_from_frozen(json.loads(a.frozen.read_text(encoding="utf-8")), a.outcome, feats)
+        frozen_info["frozen_sha256"] = file_sha256(a.frozen)
     if a.mode == "reconstruction_only":
         if feats or a.strength != 0:
             raise ValueError("reconstruction_only takes no --features and requires --strength 0")
     elif not feats or len(set(feats)) != len(feats):
         raise ValueError("--features must contain unique integer IDs")
+    if (a.controls is None) != (a.control_index is None):
+        raise ValueError("--controls and --control-index must be given together")
+    if a.controls is not None and a.direction_control_index is not None:
+        raise ValueError("Use either --controls (feature control) or --direction-control-index, not both")
+    if a.controls is not None and a.mode == "reconstruction_only":
+        raise ValueError("reconstruction_only has no target features to control for")
 
     with a.contexts.open(encoding="utf-8", newline="") as f:
         contexts = {r["unique_prompt_id"]: r for r in csv.DictReader(f)}
@@ -189,17 +305,22 @@ def main():
             raise ValueError(f"Baseline row is not {a.split} data: {r['unique_prompt_id']}")
 
     ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
+    ckpt_sha256 = file_sha256(a.checkpoint)
+    role_info = {"run_role": "target" if feats else "reconstruction_only"}
+    if a.controls is not None:
+        feats, role_info = resolve_control_run(json.loads(a.controls.read_text(encoding="utf-8")),
+                                               feats, a.control_index, ckpt_sha256)
     conf = ckpt["config"]
     sae = SparseAutoencoder(conf["input_dim"], conf["dictionary_size"], conf.get("top_k"), conf.get("l1_coefficient", 0.0))
     sae.load_state_dict(ckpt["model"])
     norm = ckpt.get("normalization", {})
     center = norm.get("center"); scale = norm.get("scale")
     hook_kwargs = {"normalization_center": center, "normalization_scale": scale}
-    if a.mode == "clamp_positive":
-        if a.clamp_value is None:
-            raise ValueError("clamp_positive requires a validation-derived --clamp-value")
-        hook_kwargs["clamp_value"] = a.clamp_value
     strength_units = {}
+    if a.mode == "clamp_floor":
+        hook_kwargs["clamp_value"], strength_units = clamp_floor(sae, ckpt, feats, a.strength, a.strength_reference, a.clamp_value)
+    elif a.clamp_value is not None:
+        raise ValueError("--clamp-value is only used with --mode clamp_floor")
     if a.mode == "add":
         ref, residual_per_unit = additive_reference(sae, ckpt, feats, a.strength_reference)
         hook_kwargs["add_reference"] = ref
@@ -207,6 +328,10 @@ def main():
         strength_units = {"strength_reference": a.strength_reference,
                           "latent_delta": [a.strength * v for v in ref.tolist()],
                           "residual_delta_l2": [abs(a.strength) * v for v in residual_per_unit.tolist()]}
+    hook_mode = a.mode
+    if a.direction_control_index is not None:
+        extra, role_info = resolve_direction_control(a.mode, a.direction_control_index, feats)
+        hook_kwargs.update(extra); hook_mode = "random_direction"
     model, tokenizer = _load_model(a.model_id, a.revision, a.device,
         torch.bfloat16 if a.dtype == "bfloat16" else torch.float16, a.local_files_only, "sdpa",
         model_sharding=a.model_sharding)
@@ -247,12 +372,13 @@ def main():
     baseline_manifest, baseline_manifest_path = validate_baseline_manifest(
         a.baseline, contexts_fingerprint, expected_baseline_settings)
 
-    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl"]
+    zero_strength_is_neutral = zero_strength_is_neutral_run(a.mode, a.strength, a.clamp_value)
+    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl", "run_role", "residual_delta_l2"]
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
                 "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
                 "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
                 "model_device_map": model_device_map, "input_device": str(input_device),
-                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats,
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats, **role_info, **frozen_info,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "input_fingerprints": {"contexts_csv_sha256": contexts_fingerprint,
                     "baseline_csv_sha256": file_sha256(a.baseline),
@@ -297,7 +423,7 @@ def main():
                     if a.prefill_mode == "chunked" else 1)
                 expected_hook_call = (prefill_calls - 1 if a.token_position == "prompt_last"
                     else prefill_calls + branch_index - 1)
-                with SAESteeringHook(model, a.layer, sae, feats, a.mode, a.strength, token_index=-1,
+                with SAESteeringHook(model, a.layer, sae, feats, hook_mode, a.strength, token_index=-1,
                                      apply_on_call=expected_hook_call, **hook_kwargs) as steering_hook:
                     score = score_choice_pair(model, tokenizer, r[variant_column],
                         r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"],
@@ -313,9 +439,7 @@ def main():
                 b = baselines[key]
                 base_p = float(b["arm_a_branch_probability_restricted"])
                 p_a = float(score["branch_probability_a"])
-                neutral_zero_strength_modes = {"amplify", "suppress", "add", "matched_random_feature"}
-                if (a.mode in neutral_zero_strength_modes and a.strength == 0
-                        and abs(p_a - base_p) > 1e-5):
+                if zero_strength_is_neutral and abs(p_a - base_p) > 1e-5:
                     raise RuntimeError(f"Zero-strength steering diverged from matched baseline by {abs(p_a-base_p):.3g}")
                 label_a, label_b = r["arm_a_original_label"], r["arm_b_original_label"]
                 human = r["target_human_choice"]
@@ -344,9 +468,10 @@ def main():
                     "model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
                     "inference_seconds": time.time()-started, "inference_status": "ok",
                     "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),
-                    "sae_checkpoint_sha256": __import__("hashlib").sha256(a.checkpoint.read_bytes()).hexdigest(),
+                    "sae_checkpoint_sha256": ckpt_sha256,
                     "paired_baseline_probability": base_p, "probability_delta": p_a-base_p,
-                    "paired_branch_kl": paired_branch_kl(base_p, p_a)})
+                    "paired_branch_kl": paired_branch_kl(base_p, p_a),
+                    "run_role": role_info["run_role"], "residual_delta_l2": steering_hook.last_delta_l2})
                 sink.write(row)
             except Exception as exc:
                 err = a.output.with_name(a.output.stem + "_failed.jsonl")
