@@ -14,7 +14,7 @@ are project implementations, not claimed to be the authors' analysis code.
 from __future__ import annotations
 import numpy as np
 from scipy.optimize import minimize
-from scipy.special import expit, logit
+from scipy.special import expit
 
 def choice_probability(mean_difference, information_difference, alpha, first_label_bias, sigma):
     """P(choose arm A); arm A is the label named first in the instructions."""
@@ -44,10 +44,68 @@ def fit_wilson_model(mean_difference, information_difference, choices_a,
         y=np.asarray(expected_probabilities,dtype=float)
         if len(y)!=len(x) or not np.all(np.isfinite(y)) or np.any((y<0)|(y>1)):raise ValueError("expected probabilities must align, be finite and lie in [0,1]")
     if np.any((y!=0)&(y!=1)) and expected_probabilities is None:raise ValueError("sampled choices must be binary")
-    alpha_identifiable=bool(np.any(info!=0))
-    fit_information=fit_information and alpha_identifiable
-    if not np.any(x!=0) and not np.any(info!=0):
-        raise ValueError("reward and information differences are all zero (check that reward/information columns were joined)")
+    if x.ndim != 1 or info.ndim != 1 or y.ndim != 1:
+        raise ValueError("mean_difference, information_difference, and choices_a must be 1-D")
+    if y.ndim != 1:raise ValueError("choices_a must be 1-D")
+    # Reward variation anchors the absolute scale. A known, nonzero constant
+    # reward also anchors it when no free first-label intercept is fitted.
+    reward_varies=np.ptp(x)>0
+    constant_reward=float(x[0])
+    requested_bias=bool(fit_first_label_bias)
+    scale_anchored=bool(reward_varies or (constant_reward!=0 and not requested_bias))
+    intercept=np.ones_like(x)
+    base=np.column_stack((x,intercept))
+    alpha_identifiable=bool(np.linalg.matrix_rank(np.column_stack((base,info))) > np.linalg.matrix_rank(base))
+    fit_information=bool(fit_information and alpha_identifiable)
+    bias_design=np.column_stack((x,info if fit_information else np.zeros_like(info)))
+    first_label_bias_identifiable=bool(scale_anchored and np.linalg.matrix_rank(np.column_stack((bias_design,intercept))) > np.linalg.matrix_rank(bias_design))
+    fit_first_label_bias=bool(requested_bias and first_label_bias_identifiable)
+
+    def objective_for_design(design, theta):
+        p=np.clip(expit(design @ theta),1e-12,1-1e-12)
+        return float(-np.sum(y*np.log(p)+(1-y)*np.log1p(-p)))
+
+    if not scale_anchored:
+        # Fit identifiable coefficient/scale ratios rather than rejecting a
+        # constant-reward design. With a free bias, c and b share an intercept;
+        # only (c+b)/sigma and, when information varies, alpha/sigma are estimable.
+        columns=[];names=[]
+        information_varies=np.ptp(info)>0
+        if fit_information and information_varies:
+            columns.append(info);names.append("alpha_over_sigma")
+        if requested_bias:
+            columns.append(intercept);names.append("composite_intercept_over_sigma")
+        elif not information_varies and np.any(info!=0):
+            columns.append(intercept);names.append("composite_log_odds_over_sigma")
+        if not columns:
+            nll=float(-np.sum(y*np.log(.5)+(1-y)*np.log(.5)))
+            return {"success":True,"optimizer_success":True,"optimizer_status":"not_needed_fixed_predictor",
+                "message":"No free parameter is identifiable; predictor is fixed at zero","fit_status":"fixed_predictor",
+                "n":len(y),"alpha_information_bonus":None,"alpha_identifiable":False,
+                "alpha_over_sigma":None,"first_label_bias":None,"first_label_bias_identifiable":False,
+                "first_label_bias_fitted":False,"first_label_bias_over_sigma":None,
+                "sigma_decision_noise_scale":None,"sigma_identifiable":False,
+                "composite_intercept_over_sigma":None,"composite_log_odds_over_sigma":None,
+                "negative_log_likelihood":nll,"fit_target":"expected_choice_probability_cross_entropy" if expected_probabilities is not None else "sampled_binary_choice_mle",
+                "identifiability_mode":"fixed_predictor","model_probability_interpretation":"conditional choice policy; individual cognitive parameters are not identified"}
+        design=np.column_stack(columns)
+        result=minimize(lambda theta:objective_for_design(design,theta),np.zeros(len(names)),method="L-BFGS-B",
+            bounds=[(-40,40)]*len(names))
+        estimates=dict(zip(names,[float(v) for v in result.x]))
+        success=bool(result.success)
+        return {"success":success,"optimizer_success":success,
+            "optimizer_status":"converged" if success else "optimizer_failed","message":str(result.message),
+            "fit_status":"reduced_composite" if success else "optimizer_failed","n":len(y),
+            "alpha_information_bonus":None,"alpha_identifiable":False,
+            "alpha_over_sigma":estimates.get("alpha_over_sigma"),"first_label_bias":None,
+            "first_label_bias_identifiable":False,"first_label_bias_fitted":False,
+            "first_label_bias_over_sigma":estimates.get("composite_intercept_over_sigma") if constant_reward==0 else None,
+            "sigma_decision_noise_scale":None,"sigma_identifiable":False,
+            "composite_intercept_over_sigma":estimates.get("composite_intercept_over_sigma"),
+            "composite_log_odds_over_sigma":estimates.get("composite_log_odds_over_sigma"),
+            "negative_log_likelihood":float(result.fun),
+            "fit_target":"expected_choice_probability_cross_entropy" if expected_probabilities is not None else "sampled_binary_choice_mle",
+            "identifiability_mode":"reduced_composite","model_probability_interpretation":"conditional choice policy; only the reported coefficient/scale combinations are identified"}
     # Optimize [alpha, first-label bias, log sigma], fixing disabled terms at zero.
     def unpack(theta):
         k=0;alpha=float(theta[k]) if fit_information else 0.;k+=int(fit_information)
@@ -61,10 +119,18 @@ def fit_wilson_model(mean_difference, information_difference, choices_a,
     bounds=([(-200,200)] if fit_information else [])+([(-20,20)] if fit_first_label_bias else [])+[(np.log(1e-3),np.log(1e3))]
     result=minimize(objective,np.array(init),method="L-BFGS-B",bounds=bounds)
     alpha,bias,sigma=unpack(result.x)
-    return {"success":bool(result.success),"message":str(result.message),"n":len(y),
+    return {"success":bool(result.success),"optimizer_success":bool(result.success),
+      "optimizer_status":"converged" if result.success else "optimizer_failed",
+      "fit_status":"converged" if result.success else "optimizer_failed","message":str(result.message),"n":len(y),
       "alpha_information_bonus":alpha if fit_information else None,"alpha_identifiable":alpha_identifiable,
-      "first_label_bias":bias if fit_first_label_bias else None,"first_label_bias_fitted":bool(fit_first_label_bias),
-      "sigma_decision_noise_scale":sigma,"negative_log_likelihood":float(result.fun),
+      "alpha_over_sigma":alpha/sigma if fit_information else None,
+      "first_label_bias":bias if fit_first_label_bias else None,
+      "first_label_bias_identifiable":first_label_bias_identifiable,
+      "first_label_bias_fitted":bool(fit_first_label_bias),
+      "first_label_bias_over_sigma":bias/sigma if fit_first_label_bias else None,
+      "sigma_decision_noise_scale":sigma,"sigma_identifiable":scale_anchored,
+      "composite_intercept_over_sigma":None,"composite_log_odds_over_sigma":None,
+      "negative_log_likelihood":float(result.fun),"identifiability_mode":"full_scale",
       "fit_target":"expected_choice_probability_cross_entropy" if expected_probabilities is not None else "sampled_binary_choice_mle",
       "model_probability_interpretation":"conditional choice policy parameters; not identical to human psychological parameters"}
 

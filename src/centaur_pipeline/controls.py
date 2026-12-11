@@ -6,13 +6,24 @@ among live features, because frequency spans orders of magnitude; distance is
 the mean squared difference of the two ranks. Selection is deterministic (ties
 broken by feature ID), so no seed is needed.
 
-With n = 19 controls, "the target beats all 19" has chance probability 1/20 =
-0.05 under the null that the target is just one of 20 similar features.
+The 19 matches are deterministic descriptive controls. They are not treated as
+exchangeable samples from a null distribution, and comparisons do not produce
+inferential p-values.
 """
 from __future__ import annotations
 import numpy as np
+from .provenance import fingerprint
 
 DEFAULT_N_CONTROLS = 19
+
+
+def validate_frozen_fingerprint(frozen):
+    """Reject a missing or stale fingerprint before consuming a frozen file."""
+    recorded = frozen.get("frozen_fingerprint")
+    payload = {k: v for k, v in frozen.items() if k != "frozen_fingerprint"}
+    if not isinstance(recorded, str) or recorded != fingerprint(payload):
+        raise ValueError("Frozen feature fingerprint is missing or invalid")
+    return recorded
 
 
 def percentile_rank(values):

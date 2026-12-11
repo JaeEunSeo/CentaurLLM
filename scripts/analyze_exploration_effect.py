@@ -8,8 +8,9 @@ controls. For the chosen outcome it reports
 - baseline exploration signal: outcome probability at horizon 6 minus horizon 1
 - steering effect: (steered - baseline) change at horizon 6 minus at horizon 1, with a
   participant-cluster bootstrap CI (seed 42, 2,000 resamples)
-- the target's signed effect against each control set (one-sided rank test; 19 controls
-  -> beating all gives p = 0.05)
+- the target's signed effect relative to each control effect distribution, with an
+  average-tie descriptive rank and the number of controls it outperformed. Controls
+  are deterministic matches, not exchangeable null samples, so no p-value is computed.
 - rows and participant-group counts actually analysed (reported as a limitation when small)
 
 directed = Unequal Information ([1,3]) rows, P(less-seen arm);
@@ -21,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from centaur_pipeline.behavior import (OUTCOME_SPECS, bootstrap_horizon_contrast, control_rank_test,
+from centaur_pipeline.behavior import (OUTCOME_SPECS, bootstrap_horizon_contrast, describe_control_comparison,
                                        horizon_contrast, paired_outcome_deltas, signed_effect,
                                        vocabulary_mass_ratio, _float)
 from centaur_pipeline.provenance import file_sha256, fingerprint
@@ -73,13 +74,13 @@ def analyze(baseline_rows, runs, outcome, expected_direction, n_boot=2000, seed=
             continue
         effects = [signed_effect(horizon_contrast(paired_outcome_deltas(baseline_rows, got[j]["rows"], outcome))["effect"],
                                  expected_direction, mode) for j in range(n_controls)]
-        report[role] = {"status": "complete", **control_rank_test(signed, effects), "signed_effects": effects}
-    # Supported only if the signed CI excludes 0 on the hypothesised side AND the target beats both control sets.
+        report[role] = {"status": "complete", **describe_control_comparison(signed, effects), "signed_effects": effects}
+    # This is a prespecified descriptive criterion, not a control-based significance test.
     factor = signed_effect(1.0, expected_direction, mode)
     signed_ci = sorted(factor * v for v in (effect["ci_low"], effect["ci_high"])) if effect["ci_low"] is not None else None
     report["steering_effect"]["signed_ci"] = signed_ci
-    report["supports_hypothesis"] = bool(signed_ci and signed_ci[0] > 0
-                                         and all(report[r].get("beats_all") for r in CONTROL_ROLES))
+    report["descriptive_criteria_met"] = bool(signed_ci and signed_ci[0] > 0
+        and all(report[r].get("n_controls_outperformed") == n_controls for r in CONTROL_ROLES))
     report["limitations"] = [f"{effect['n_participant_groups']} participant groups: cluster bootstrap CI may be too narrow "
                              "when groups are few; interpret as descriptive, not definitive",
                              "Wilson transcripts are in Minitaur's training data; Final is held out from feature "
@@ -109,7 +110,7 @@ def main():
         f.write(json.dumps(report, indent=2) + "\n")
     e = report["steering_effect"]
     print(json.dumps({"outcome": a.outcome, "effect": e["effect"], "ci": [e["ci_low"], e["ci_high"]],
-                      "supports_hypothesis": report["supports_hypothesis"]}))
+                      "descriptive_criteria_met": report["descriptive_criteria_met"]}))
 
 
 if __name__ == "__main__":

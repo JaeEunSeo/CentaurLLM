@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "artifacts" / "minitaur_baseline"))
 from centaur_pipeline.sae import SparseAutoencoder
 from centaur_pipeline.steering import SAESteeringHook
 from centaur_pipeline.provenance import file_sha256, fingerprint
+from centaur_pipeline.controls import parse_id_list, validate_frozen_fingerprint
 from evaluate_minitaur_baseline import (_load_model, score_choice_pair, VARIANTS,
     validate_candidate_boundary)
 from choice_probability import first_divergence
@@ -28,6 +29,9 @@ FINAL_SPLIT = "Final Steering Evaluation"
 # Random-direction control j uses seed DIRECTION_SEED_BASE + j (fixed, recorded in the manifest).
 DIRECTION_SEED_BASE = 10_000
 N_DIRECTION_CONTROLS = 19
+FROZEN_EXECUTION_FIELDS = ("mode", "strength_reference", "clamp_value", "layer", "token_position",
+    "prompt_variant", "model_id", "model_revision", "dtype", "device", "model_sharding",
+    "prefill_mode", "prefill_chunk_size")
 # Feature Validation is allowed for selection-time measurements (e.g. SAE splice-in
 # KL/CE, strength choice) so they never touch the final held-out split.
 STEERING_SPLITS = (FINAL_SPLIT, "Feature Validation")
@@ -86,21 +90,29 @@ def clamp_floor(sae, checkpoint, feature_ids, strength, statistic="max", clamp_v
                    "clamp_latent_value": floor.tolist()}
 
 
-def resolve_control_run(controls, target_feats, control_index, checkpoint_sha256):
+def resolve_control_run(controls, target_feats, control_index, checkpoint_sha256, frozen_sha256=None):
     """Features to steer for feature-control run `control_index` from a select_matched_controls.py file.
 
     The file must have been built for exactly these targets and this SAE checkpoint, so a
     control run can never be paired with the wrong target. Returns (features, run_info entries).
     """
+    recorded = controls.get("controls_fingerprint")
+    payload = {k: v for k, v in controls.items() if k != "controls_fingerprint"}
+    if not isinstance(recorded, str) or recorded != fingerprint(payload):
+        raise ValueError("Controls fingerprint is missing or invalid")
     if controls.get("target_feature_ids") != list(target_feats):
         raise ValueError(f"Controls file targets {controls.get('target_feature_ids')} differ from --features {list(target_feats)}")
     if controls.get("sae_checkpoint_sha256") != checkpoint_sha256:
         raise ValueError("Controls file was built from a different SAE checkpoint")
+    if frozen_sha256 is not None and controls.get("frozen_file_sha256") != frozen_sha256:
+        raise ValueError("Controls file was built from a different frozen discovery file")
     sets = controls.get("control_sets") or []
     if not 0 <= control_index < len(sets):
         raise ValueError(f"--control-index must be in [0, {len(sets) - 1}]")
     feats = [int(f) for f in sets[control_index]]
-    if len(feats) != len(target_feats) or set(feats) & set(target_feats):
+    all_controls = [int(f) for control_set in sets for f in control_set]
+    if (len(feats) != len(target_feats) or len(set(feats)) != len(feats)
+            or set(feats) & set(target_feats) or len(set(all_controls)) != len(all_controls)):
         raise ValueError("Control set must have one non-target feature per target")
     return feats, {"run_role": "feature_control", "control_index": control_index,
                    "control_targets": list(target_feats), "controls_fingerprint": controls.get("controls_fingerprint")}
@@ -112,21 +124,111 @@ def targets_from_frozen(frozen, outcome, requested=()):
     With `requested`, those IDs are used but each must be a validated feature of the outcome.
     Returns (feature IDs, manifest entries with the expected direction of each feature).
     """
+    validate_frozen_fingerprint(frozen)
     by_outcome = frozen.get("feature_ids_by_outcome") or {}
     if outcome not in by_outcome:
         raise ValueError(f"Frozen file has no outcome {outcome!r}; has {sorted(by_outcome)}")
     value = by_outcome[outcome]
-    validated = [int(x) for x in value.split(",") if x.strip()] if isinstance(value, str) else [int(x) for x in value]
-    feats = list(requested) if requested else validated
+    validated = parse_id_list(value)
+    if len(set(validated)) != len(validated):
+        raise ValueError(f"Frozen {outcome} features contain duplicate IDs")
+    feats = parse_id_list(requested) if requested else validated
+    if len(set(feats)) != len(feats):
+        raise ValueError("Requested feature IDs must be unique")
     if not feats:
         raise ValueError(f"No validated {outcome} features in the frozen file; nothing to steer")
     extra = [f for f in feats if f not in validated]
     if extra:
         raise ValueError(f"Features {extra} are not validated {outcome} features in the frozen file")
-    directions = {int(f["feature_id"]): int(f["expected_direction"]) for f in frozen.get("features", [])
-                  if f.get("outcome") == outcome}
+    directions = {}
+    for feature in frozen.get("features", []):
+        if feature.get("outcome") == outcome:
+            try:
+                direction = int(feature["expected_direction"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(f"Frozen feature {feature.get('feature_id')} has no valid expected_direction")
+            if direction not in (-1, 1):
+                raise ValueError(f"Frozen feature {feature.get('feature_id')} expected_direction must be -1 or +1")
+            directions[int(feature["feature_id"])] = direction
+    missing_directions = [f for f in feats if f not in directions]
+    if missing_directions:
+        raise ValueError(f"Frozen features {missing_directions} have no validated direction metadata")
     return feats, {"frozen_outcome": outcome, "expected_direction": {str(f): directions.get(f) for f in feats},
                    "frozen_fingerprint": frozen.get("frozen_fingerprint")}
+
+
+def validate_final_settings_document(document, runtime):
+    """Fail closed unless Final settings came from a completed validation decision."""
+    if not isinstance(document, dict):
+        raise ValueError("Frozen settings must be a JSON object")
+    recorded = document.get("decision_fingerprint")
+    payload = {k: v for k, v in document.items() if k != "decision_fingerprint"}
+    if not isinstance(recorded, str) or recorded != fingerprint(payload):
+        raise ValueError("Frozen settings decision fingerprint is missing or invalid")
+    config = document.get("frozen_configuration")
+    if not isinstance(config, dict):
+        raise ValueError("Frozen settings have no validation configuration")
+    if document.get("selected_strength") is None or config.get("selected_strength") != document.get("selected_strength"):
+        raise ValueError("Validation did not select a frozen strength")
+    if not document.get("selected_level_passed") or config.get("validation_split") != "Feature Validation":
+        raise ValueError("Configuration was not selected successfully on Feature Validation")
+    sources = config.get("validation_run_manifest_fingerprints")
+    if (not isinstance(sources, list) or len(sources) != 39
+            or any(not isinstance(x, str) or not x for x in sources)):
+        raise ValueError("Frozen settings require one target and all 38 Feature Validation control manifests")
+    if len(set(sources)) != 39:
+        raise ValueError("Frozen settings validation run manifest fingerprints must be unique")
+    required = FROZEN_EXECUTION_FIELDS + ("target_feature_ids", "outcome", "expected_direction",
+        "selected_strength", "contexts_csv_sha256", "sae_checkpoint_sha256", "frozen_file_sha256",
+        "frozen_fingerprint", "control_fingerprints", "direction_control_seeds",
+        "validation_baseline_sha256", "validation_baseline_manifest_fingerprint",
+        "validation_split_ids_fingerprint")
+    missing = [key for key in required if key not in config]
+    if missing:
+        raise ValueError(f"Frozen settings are incomplete: {missing}")
+    for key in ("validation_baseline_sha256", "validation_baseline_manifest_fingerprint", "validation_split_ids_fingerprint"):
+        if not isinstance(config.get(key), str) or not config[key]:
+            raise ValueError(f"Frozen settings have invalid validation provenance: {key}")
+    if len(config["control_fingerprints"]) != 1 or not config["control_fingerprints"][0]:
+        raise ValueError("Frozen settings lack the matched-control provenance fingerprint")
+    if config["direction_control_seeds"] != [DIRECTION_SEED_BASE + i for i in range(N_DIRECTION_CONTROLS)]:
+        raise ValueError("Frozen settings direction-control seeds are invalid")
+    checked = FROZEN_EXECUTION_FIELDS + ("target_feature_ids", "outcome", "expected_direction", "contexts_csv_sha256",
+        "sae_checkpoint_sha256", "frozen_file_sha256", "frozen_fingerprint")
+    mismatches = {key: (config.get(key), runtime.get(key)) for key in checked
+        if config.get(key) != runtime.get(key)}
+    if mismatches:
+        raise ValueError(f"Final invocation differs from Feature Validation frozen settings: {mismatches}")
+    return config
+
+
+def require_final_configuration(split, frozen, outcome, frozen_settings, features):
+    if split == FINAL_SPLIT:
+        if frozen is None or outcome is None or frozen_settings is None:
+            raise ValueError("Final Steering Evaluation requires --frozen, --outcome, and --frozen-settings")
+        if features:
+            raise ValueError("Final Steering Evaluation rejects manual --features; use all features from the frozen outcome")
+    elif frozen_settings is not None:
+        raise ValueError("--frozen-settings is only used for Final Steering Evaluation")
+
+
+def resolve_final_overrides(config, strength, strength_reference, clamp_value):
+    selected_strength=float(config["selected_strength"])
+    if strength is not None and strength!=selected_strength:
+        raise ValueError("--strength differs from the Feature Validation frozen strength")
+    if strength_reference is not None and strength_reference!=config["strength_reference"]:
+        raise ValueError("--strength-reference differs from the Feature Validation frozen reference")
+    if clamp_value!=config["clamp_value"]:
+        raise ValueError("--clamp-value differs from the Feature Validation frozen configuration")
+    return selected_strength,config["strength_reference"]
+
+
+def resolve_final_control_file(controls, target_feats, control_index, checkpoint_sha256,
+                               frozen_sha256, final_config):
+    feats,info=resolve_control_run(controls,target_feats,control_index,checkpoint_sha256,frozen_sha256)
+    if info.get("controls_fingerprint") not in final_config["control_fingerprints"]:
+        raise ValueError("Control file fingerprint was not part of the Feature Validation frozen decision")
+    return feats,info
 
 
 def zero_strength_is_neutral_run(mode, strength, clamp_value=None):
@@ -228,6 +330,8 @@ def main():
     p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only); "
                    "with --frozen, a subset of the validated features")
     p.add_argument("--frozen", type=Path, help="C's frozen discovery JSON; targets come from feature_ids_by_outcome[--outcome]")
+    p.add_argument("--frozen-settings", type=Path,
+                   help="write-once Feature Validation decision JSON required for Final Steering Evaluation")
     p.add_argument("--outcome", choices=["directed", "random"], help="which frozen outcome's features to steer (with --frozen)")
     p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
@@ -235,9 +339,9 @@ def main():
     p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_floor",
                                        "reconstruction_only", "add"], required=True,
                    help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
-    p.add_argument("--strength", type=float, default=0.0,
+    p.add_argument("--strength", type=float, default=None,
                    help="amplify/suppress: multiplicative factor; add/clamp_floor: multiple k of --strength-reference")
-    p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default="max",
+    p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default=None,
                    help="add/clamp_floor: per-feature activation scale from the checkpoint's feature_stats")
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
@@ -266,9 +370,12 @@ def main():
 
     if not a.contexts.is_file() or not a.baseline.is_file() or not a.checkpoint.is_file():
         raise FileNotFoundError("contexts, baseline, and SAE checkpoint must all exist")
+    if a.frozen_settings is not None and not a.frozen_settings.is_file():
+        raise FileNotFoundError(f"Frozen settings decision does not exist: {a.frozen_settings}")
     if a.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no model download attempted")
     feats = [int(v) for v in a.features.split(",") if v.strip()]
+    require_final_configuration(a.split,a.frozen,a.outcome,a.frozen_settings,a.features)
     frozen_info = {}
     if (a.frozen is None) != (a.outcome is None):
         raise ValueError("--frozen and --outcome must be given together")
@@ -277,6 +384,29 @@ def main():
             raise ValueError("reconstruction_only takes no target features")
         feats, frozen_info = targets_from_frozen(json.loads(a.frozen.read_text(encoding="utf-8")), a.outcome, feats)
         frozen_info["frozen_sha256"] = file_sha256(a.frozen)
+    final_frozen_config = None
+    if a.split == FINAL_SPLIT:
+        direction_values = set(frozen_info["expected_direction"].values())
+        if len(direction_values) != 1:
+            raise ValueError("Final target features must share one frozen expected direction")
+        runtime = {"mode": a.mode, "strength_reference": a.strength_reference or "max",
+            "clamp_value": a.clamp_value, "layer": a.layer, "token_position": a.token_position,
+            "prompt_variant": a.prompt_variant, "model_id": a.model_id, "model_revision": a.revision,
+            "dtype": a.dtype, "device": a.device, "model_sharding": a.model_sharding,
+            "prefill_mode": a.prefill_mode, "prefill_chunk_size": a.prefill_chunk_size,
+            "target_feature_ids": feats, "outcome": a.outcome, "expected_direction": next(iter(direction_values)),
+            "contexts_csv_sha256": file_sha256(a.contexts),
+            "sae_checkpoint_sha256": file_sha256(a.checkpoint), "frozen_file_sha256": frozen_info["frozen_sha256"],
+            "frozen_fingerprint": frozen_info["frozen_fingerprint"]}
+        final_frozen_config = validate_final_settings_document(
+            json.loads(a.frozen_settings.read_text(encoding="utf-8")), runtime)
+        selected_strength,a.strength_reference=resolve_final_overrides(final_frozen_config,
+            a.strength,a.strength_reference,a.clamp_value)
+        a.strength = selected_strength
+    if a.strength is None:
+        a.strength = 0.0
+    if a.strength_reference is None:
+        a.strength_reference = "max"
     if a.mode == "reconstruction_only":
         if feats or a.strength != 0:
             raise ValueError("reconstruction_only takes no --features and requires --strength 0")
@@ -308,8 +438,12 @@ def main():
     ckpt_sha256 = file_sha256(a.checkpoint)
     role_info = {"run_role": "target" if feats else "reconstruction_only"}
     if a.controls is not None:
-        feats, role_info = resolve_control_run(json.loads(a.controls.read_text(encoding="utf-8")),
-                                               feats, a.control_index, ckpt_sha256)
+        controls_doc=json.loads(a.controls.read_text(encoding="utf-8"))
+        if final_frozen_config is not None:
+            feats,role_info=resolve_final_control_file(controls_doc,feats,a.control_index,ckpt_sha256,
+                frozen_info["frozen_sha256"],final_frozen_config)
+        else:
+            feats,role_info=resolve_control_run(controls_doc,feats,a.control_index,ckpt_sha256)
     conf = ckpt["config"]
     sae = SparseAutoencoder(conf["input_dim"], conf["dictionary_size"], conf.get("top_k"), conf.get("l1_coefficient", 0.0))
     sae.load_state_dict(ckpt["model"])
@@ -370,7 +504,7 @@ def main():
         "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
         "model_device_map": model_device_map}
     baseline_manifest, baseline_manifest_path = validate_baseline_manifest(
-        a.baseline, contexts_fingerprint, expected_baseline_settings)
+        a.baseline, contexts_fingerprint, {**expected_baseline_settings, "split_filter": a.split})
 
     zero_strength_is_neutral = zero_strength_is_neutral_run(a.mode, a.strength, a.clamp_value)
     fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl", "run_role", "residual_delta_l2"]
@@ -378,7 +512,10 @@ def main():
                 "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
                 "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
                 "model_device_map": model_device_map, "input_device": str(input_device),
-                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats, **role_info, **frozen_info,
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode,
+                "strength": a.strength, "strength_reference": a.strength_reference, "clamp_value": a.clamp_value,
+                "frozen_settings_sha256": file_sha256(a.frozen_settings) if a.frozen_settings else None,
+                "strength_units": strength_units, "features": feats, **role_info, **frozen_info,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
                 "input_fingerprints": {"contexts_csv_sha256": contexts_fingerprint,
                     "baseline_csv_sha256": file_sha256(a.baseline),

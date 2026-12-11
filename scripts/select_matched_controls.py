@@ -14,7 +14,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from centaur_pipeline.controls import (DEFAULT_N_CONTROLS, bh_passed_union, parse_id_list,
-                                       select_matched_feature_controls)
+                                       select_matched_feature_controls, validate_frozen_fingerprint)
 from centaur_pipeline.provenance import file_sha256, fingerprint
 
 
@@ -25,6 +25,7 @@ def build_controls(checkpoint, checkpoint_sha256, targets, frozen=None, frozen_s
         raise ValueError("SAE checkpoint has no feature_stats frequency/max; retrain with the current scripts/train_sae.py")
     exclude = set(parse_id_list(extra_exclude))
     if frozen is not None:
+        validate_frozen_fingerprint(frozen)
         exclude.update(bh_passed_union(frozen))
         frozen_ids = set()
         for value in frozen.get("feature_ids_by_outcome", {}).values():

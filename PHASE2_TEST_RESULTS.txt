@@ -1,0 +1,38 @@
+CentaurLLM Phase 2 test log summary
+Date: 2026-12-11 Asia/Seoul
+Environment: conda centaur-integration
+Integration worktree: /Users/thed.w/Documents/ChatGPT/LLM Final project/centaur_review_pr11_pr12
+
+Object / ref verification
+  origin/main   c0bb277ffdab4b92fb6397cb8a154d06e8e48120  PASS
+  origin/pr/11  fc6fae611e688d6d86f1b0dda6cbc0e0cbcd6a04  PASS
+  origin/pr/12  57c496f299e1eabdb596f071a148175aec13f4dc  PASS
+  cat-file commit-object checks for all three SHAs: PASS
+
+Baseline on origin/main
+  compileall src scripts artifacts/minitaur_baseline artifacts/horizon_preprocessing tests: PASS
+  python -m unittest discover -s tests -v: PASS, 63 tests
+  helper suite (choice_probability, prompt_variants, result_storage): PARTIAL
+    5 tests passed; test_prompt_variants.setUpClass errored because
+    artifacts/minitaur_baseline/pilot_contexts.csv is absent.
+
+PR-only validation (detached worktrees)
+  PR #11 fc6fae611e688d6d86f1b0dda6cbc0e0cbcd6a04:
+    compileall: PASS; unittest discover: PASS, 91 tests
+  PR #12 57c496f299e1eabdb596f071a148175aec13f4dc:
+    compileall: PASS; unittest discover: PASS, 64 tests
+
+Merged integration before revisions
+  unittest discover: PASS, 92 tests
+  existing mutation_check.py: PASS
+
+Revised integration at c580b07cd6239031815762eac468ddad6e47fb89
+  compileall: PASS
+  python -m unittest discover -s tests -v: PASS, 93 tests
+  git diff --check: PASS
+  python tests/mutation_check.py: PASS, unmutated suite passed; 19/19 mutants killed
+
+Notes
+  Tests were CPU/synthetic/local only. No Minitaur weights, participant data,
+  Final Steering Evaluation behavior, or full experiment were read or run.
+  No test was reported as passing unless it completed successfully.

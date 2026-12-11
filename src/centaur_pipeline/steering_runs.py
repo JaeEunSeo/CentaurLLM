@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv, json
 from collections import defaultdict
 from pathlib import Path
+from .provenance import fingerprint
 
 CONTROL_ROLES = ("feature_control", "direction_control")
 
@@ -17,7 +18,12 @@ def load_run(path):
     manifest_path = path.with_suffix(path.suffix + ".run.json")
     if not manifest_path.is_file():
         raise ValueError(f"Steering result has no run manifest: {manifest_path}")
-    return {"path": str(path), "manifest": json.loads(manifest_path.read_text(encoding="utf-8")), "rows": read_csv(path)}
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    recorded = manifest.get("fingerprint")
+    payload = {k: v for k, v in manifest.items() if k != "fingerprint"}
+    if not isinstance(recorded, str) or recorded != fingerprint(payload):
+        raise ValueError(f"Steering run manifest fingerprint is missing or invalid: {manifest_path}")
+    return {"path": str(path), "manifest": manifest, "rows": read_csv(path)}
 
 
 def group_runs(runs, split):

@@ -32,6 +32,95 @@ class SteeringSplitTests(unittest.TestCase):
     def test_default_split_is_final_only(self):
         self.assertEqual(self.ids(),['p1'])
 
+    def final_settings_fixture(self):
+        config={'mode':'add','strength_reference':'max','clamp_value':None,'layer':12,
+            'token_position':'opening_delimiter','prompt_variant':'full_prefix','model_id':'model',
+            'model_revision':'revision','dtype':'bfloat16','device':'cuda','model_sharding':'two-gpu',
+            'prefill_mode':'chunked','prefill_chunk_size':512,'target_feature_ids':[7],
+            'outcome':'directed','expected_direction':1,'selected_strength':5.0,
+            'validation_split':'Feature Validation','contexts_csv_sha256':'ctx','sae_checkpoint_sha256':'ckpt',
+            'frozen_file_sha256':'frozen','frozen_fingerprint':'frozen-fp','control_fingerprints':['controls-fp'],
+            'validation_baseline_sha256':'baseline','validation_baseline_manifest_fingerprint':'baseline-manifest',
+            'validation_split_ids_fingerprint':'validation-ids',
+            'direction_control_seeds':[10000+i for i in range(19)],
+            'validation_run_manifest_fingerprints':[f'{i:064x}' for i in range(39)]}
+        document={'selected_strength':5.0,'selected_level_passed':True,'frozen_configuration':config}
+        from centaur_pipeline.provenance import fingerprint
+        document['decision_fingerprint']=fingerprint(document)
+        runtime={k:config[k] for k in self.runner.FROZEN_EXECUTION_FIELDS}
+        runtime.update({k:config[k] for k in ('target_feature_ids','outcome','expected_direction','contexts_csv_sha256',
+            'sae_checkpoint_sha256','frozen_file_sha256','frozen_fingerprint')})
+        return document,runtime
+
+    def test_final_configuration_is_required_and_manual_targets_are_refused(self):
+        with self.assertRaisesRegex(ValueError,'requires --frozen'):
+            self.runner.require_final_configuration('Final Steering Evaluation',None,None,None,'')
+        with self.assertRaisesRegex(ValueError,'rejects manual --features'):
+            self.runner.require_final_configuration('Final Steering Evaluation','frozen','directed','settings','7')
+        with self.assertRaisesRegex(ValueError,'only used for Final'):
+            self.runner.require_final_configuration('Feature Validation',None,None,'settings','')
+
+    def test_final_frozen_configuration_rejects_every_override_and_bad_provenance(self):
+        doc,runtime=self.final_settings_fixture()
+        self.assertEqual(self.runner.validate_final_settings_document(doc,runtime)['selected_strength'],5.0)
+        for key,value,message in (
+            ('mode','clamp_floor','differs from Feature Validation'),
+            ('strength_reference','p99','differs from Feature Validation'),
+            ('layer',13,'differs from Feature Validation'),
+            ('token_position','prompt_last','differs from Feature Validation'),
+            ('prompt_variant','game_local','differs from Feature Validation'),
+            ('sae_checkpoint_sha256','other','differs from Feature Validation'),
+            ('frozen_file_sha256','other','differs from Feature Validation'),
+            ('contexts_csv_sha256','other','differs from Feature Validation')):
+            with self.subTest(key=key):
+                changed=dict(runtime);changed[key]=value
+                with self.assertRaisesRegex(ValueError,message):self.runner.validate_final_settings_document(doc,changed)
+        for strength,reference,clamp,message in ((10.0,'max',None,'--strength differs'),
+                (5.0,'p90',None,'--strength-reference differs'),(5.0,'max',1.0,'--clamp-value differs')):
+            with self.assertRaisesRegex(ValueError,message):
+                self.runner.resolve_final_overrides(doc['frozen_configuration'],strength,reference,clamp)
+        invalid={**doc,'decision_fingerprint':'stale'}
+        with self.assertRaisesRegex(ValueError,'decision fingerprint'):
+            self.runner.validate_final_settings_document(invalid,runtime)
+        for bad in ({**doc,'selected_level_passed':False},
+                    {**doc,'frozen_configuration':{**doc['frozen_configuration'],'validation_run_manifest_fingerprints':['one']}}):
+            from centaur_pipeline.provenance import fingerprint
+            bad['decision_fingerprint']=fingerprint({k:v for k,v in bad.items() if k!='decision_fingerprint'})
+            with self.assertRaisesRegex(ValueError,'not selected|require one target'):
+                self.runner.validate_final_settings_document(bad,runtime)
+        duplicated={**doc,'frozen_configuration':{**doc['frozen_configuration'],
+            'validation_run_manifest_fingerprints':['same']*39}}
+        from centaur_pipeline.provenance import fingerprint
+        duplicated['decision_fingerprint']=fingerprint({k:v for k,v in duplicated.items() if k!='decision_fingerprint'})
+        with self.assertRaisesRegex(ValueError,'must be unique'):
+            self.runner.validate_final_settings_document(duplicated,runtime)
+        missing_split={**doc,'frozen_configuration':{k:v for k,v in doc['frozen_configuration'].items()
+            if k!='validation_split_ids_fingerprint'}}
+        missing_split['decision_fingerprint']=fingerprint({k:v for k,v in missing_split.items() if k!='decision_fingerprint'})
+        with self.assertRaisesRegex(ValueError,'incomplete'):
+            self.runner.validate_final_settings_document(missing_split,runtime)
+
+    def test_final_control_file_must_match_frozen_discovery_and_validation_fingerprint(self):
+        from centaur_pipeline.provenance import fingerprint
+        payload={'target_feature_ids':[7],'sae_checkpoint_sha256':'ckpt','frozen_file_sha256':'frozen',
+                 'control_sets':[[8]]}
+        controls={**payload,'controls_fingerprint':fingerprint(payload)}
+        config={'control_fingerprints':[controls['controls_fingerprint']]}
+        feats,_=self.runner.resolve_final_control_file(controls,[7],0,'ckpt','frozen',config)
+        self.assertEqual(feats,[8])
+        with self.assertRaisesRegex(ValueError,'different frozen discovery'):
+            self.runner.resolve_final_control_file(controls,[7],0,'ckpt','other',config)
+        with self.assertRaisesRegex(ValueError,'not part of the Feature Validation'):
+            self.runner.resolve_final_control_file(controls,[7],0,'ckpt','frozen',{'control_fingerprints':['other']})
+    def test_control_run_rejects_tampered_control_file_fingerprint(self):
+        from centaur_pipeline.provenance import fingerprint
+        payload={'target_feature_ids':[7],'sae_checkpoint_sha256':'ckpt','control_sets':[[8]]}
+        controls={**payload,'controls_fingerprint':fingerprint(payload)}
+        self.assertEqual(self.runner.resolve_control_run(controls,[7],0,'ckpt')[0],[8])
+        controls['control_sets']=[[9]]
+        with self.assertRaisesRegex(ValueError,'Controls fingerprint'):
+            self.runner.resolve_control_run(controls,[7],0,'ckpt')
+
     def test_feature_validation_split_excludes_final_holdout_and_unpaired_rows(self):
         self.assertEqual(self.ids(split='Feature Validation'),['p2'])
 
