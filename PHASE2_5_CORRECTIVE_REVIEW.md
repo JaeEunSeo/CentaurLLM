@@ -60,7 +60,7 @@ The repository README documents a preserved 400-row seed-42 pilot and a v2 promp
 - `python -m compileall -q src scripts`: **PASS**.
 - `git diff --check`: **PASS**.
 
-Logs are captured in `PHASE2_5_TEST_RESULTS.txt` and `PHASE2_5_MUTATION_RESULTS.txt`. A first full run exposed a stale synthetic run-manifest fixture, and early structural tests exposed a spelling-regex error; both were corrected before the final passing run. The initial mutation audit also exposed a non-unique mutation pattern; it was narrowed and rerun successfully. No existing test was removed or weakened.
+Logs are captured in `PHASE2_5_TEST_RESULTS.txt` and `PHASE2_5_MUTATION_RESULTS.txt`. After source commit `514e3245784a23ecacaefab983e4c0f9bfffe2fb`, the full 108-test suite passed again from a clean worktree at `0f438cfd416dc59af4243c71bf64b0aec87976f8`; its actual stdout/stderr is appended in the test-results file. A first full run exposed a stale synthetic run-manifest fixture, and early structural tests exposed a spelling-regex error; both were corrected before the final passing run. The initial mutation audit also exposed a non-unique mutation pattern; it was narrowed and rerun successfully. No existing test was removed or weakened.
 
 ## Changed files
 
@@ -104,4 +104,4 @@ Reports and plans:
 
 There is no measured GPU, model-loading, activation, SAE, or steering result yet. The local checks validate the code and fail-closed behavior only. The actual Final prompt syntax remains unverified until the separately authorized aggregate label audit is run. Matched-feature controls remain descriptive because they are not randomized exchangeable null samples. The bootstrap CI is context-weighted and may be unstable with few participant groups. Cognitive outputs describe a conditional choice policy and are not automatically psychological parameters.
 
-**READY FOR GPU VALIDATION.** Run only Gates A–E in `PHASE3_GPU_SMOKE_COMMANDS.md` using its approved non-protected fixtures. No Final/production evaluation is included, and passing every gate does not launch or authorize the main experiment. The local source commit is `514e3245784a23ecacaefab983e4c0f9bfffe2fb`; the reporting-only follow-up commit changes no source or test code. A post-commit clean-tree regression check is recorded in the handoff.
+**READY FOR GPU VALIDATION.** Run only Gates A–E in `PHASE3_GPU_SMOKE_COMMANDS.md` using its approved non-protected fixtures. No Final/production evaluation is included, and passing every gate does not launch or authorize the main experiment. The local source commit is `514e3245784a23ecacaefab983e4c0f9bfffe2fb`; the reporting-only follow-up commit changes no source or test code. The post-commit clean-tree regression check passed at reporting commit `0f438cfd416dc59af4243c71bf64b0aec87976f8` (108 tests); the final reporting commit adds only its captured test log and this record.
