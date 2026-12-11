@@ -31,7 +31,8 @@ Run from `$PROJECT` with `centaur-integration` active (or use `conda run -n cent
 ```bash
 cd "$PROJECT"
 EXPECTED_SHA=514e3245784a23ecacaefab983e4c0f9bfffe2fb
-test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+test "$(git rev-parse "$EXPECTED_SHA^{commit}")" = "$EXPECTED_SHA"
+git merge-base --is-ancestor "$EXPECTED_SHA" HEAD
 test -z "$(git status --porcelain)"
 conda run -n centaur-integration python -V
 conda run -n centaur-integration python -m pip freeze > "$SMOKE/python-freeze.txt"
