@@ -79,6 +79,6 @@ Pass only if both runs complete, token arrays and branch indices match the paire
 ## Final record
 
 - Source commit: `d3055fb731bc69035e2765a9c13b4de4d30c8aaf`.
-- Final documentation commit: pending.
+- The report and GPU revalidation plan are committed separately after the source commit.
 - GPU revalidation result: NOT RUN.
 - Recommendation: **READY FOR GPU REVALIDATION**. The GPU rerun itself remains outstanding; no scientific or merge completion is claimed.
