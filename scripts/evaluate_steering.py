@@ -271,6 +271,63 @@ def paired_branch_kl(baseline_probability_a, steered_probability_a, eps=1e-12):
     q = min(max(float(steered_probability_a), eps), 1 - eps)
     return p * math.log(p / q) + (1 - p) * math.log((1 - p) / (1 - q))
 
+def validated_scoring_metadata(score, candidate_ids_a, candidate_ids_b, branch_index, baseline_row):
+    """Fail closed unless scorer, local tokenization, and paired baseline agree."""
+    def baseline_ids(field):
+        try:
+            value = json.loads(baseline_row[field])
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Paired baseline is missing valid {field} metadata") from exc
+        if not isinstance(value, list) or any(type(token) is not int for token in value):
+            raise ValueError(f"Paired baseline {field} must be a JSON array of integer token IDs")
+        return value
+
+    def baseline_int(field):
+        try:
+            value = int(baseline_row[field])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Paired baseline is missing valid {field} metadata") from exc
+        return value
+
+    expected_a, expected_b = list(candidate_ids_a), list(candidate_ids_b)
+    if not isinstance(branch_index, int) or branch_index < 0 or branch_index >= min(len(expected_a), len(expected_b)):
+        raise ValueError("Validated branch index is outside the candidate token sequences")
+    actual_a, actual_b = score.get("candidate_ids_a"), score.get("candidate_ids_b")
+    actual_branch = score.get("branch_index")
+    baseline_a = baseline_ids("arm_a_continuation_token_ids")
+    baseline_b = baseline_ids("arm_b_continuation_token_ids")
+    baseline_branch = baseline_int("choice_branch_token_index")
+    for name, actual, expected in (("scorer arm A", actual_a, expected_a),
+                                   ("scorer arm B", actual_b, expected_b),
+                                   ("baseline arm A", baseline_a, expected_a),
+                                   ("baseline arm B", baseline_b, expected_b)):
+        if actual != expected:
+            raise ValueError(f"{name} candidate token IDs disagree with validated tokenization")
+    if actual_branch != branch_index or baseline_branch != branch_index:
+        raise ValueError("Scorer or paired baseline branch index disagrees with validated candidate tokens")
+    if score.get("branch_token_a") != expected_a[branch_index] or score.get("branch_token_b") != expected_b[branch_index]:
+        raise ValueError("Scorer branch token IDs disagree with validated candidate tokens")
+    if score.get("branch_token_count_a") != len(expected_a) or score.get("branch_token_count_b") != len(expected_b):
+        raise ValueError("Scorer candidate token counts disagree with validated candidate tokens")
+    for field, expected in (("choice_branch_arm_a_token_id", expected_a[branch_index]),
+                            ("choice_branch_arm_b_token_id", expected_b[branch_index]),
+                            ("choice_branch_token_count_a", len(expected_a)),
+                            ("choice_branch_token_count_b", len(expected_b))):
+        if baseline_int(field) != expected:
+            raise ValueError(f"Paired baseline {field} disagrees with validated candidate tokens")
+    # Serialize actual scorer output using the baseline evaluator's convention.
+    return {
+        "arm_a_continuation_token_ids": json.dumps(actual_a),
+        "arm_b_continuation_token_ids": json.dumps(actual_b),
+        "choice_branch_token_index": actual_branch,
+        "choice_branch_arm_a_token_id": score["branch_token_a"],
+        "choice_branch_arm_b_token_id": score["branch_token_b"],
+        "choice_branch_token_count_a": score["branch_token_count_a"],
+        "choice_branch_token_count_b": score["branch_token_count_b"],
+        "boundary_status": score["boundary_status"],
+        "max_input_tokens": score["max_input_tokens"],
+    }
+
 
 def validate_baseline_manifest(baseline_path, contexts_fingerprint, expected_settings):
     """Validate evaluator or merged-shard provenance before Steering consumes a CSV."""
@@ -569,11 +626,13 @@ def main():
                 steering_hook.assert_applied_once(expected_hook_call)
                 if score["branch_index"] != branch_index or score["prefill_forward_count"] != prefill_calls:
                     raise RuntimeError("Steering target position disagrees with the scoring branch/prefill trace")
+                b = baselines[key]
+                scoring_metadata = validated_scoring_metadata(
+                    score, candidate_ids_a, candidate_ids_b, branch_index, b)
                 for gpu_name, stats in gpu_memory_report(active_gpu_indices).items():
                     previous = gpu_memory_peaks.setdefault(gpu_name, {})
                     for metric, value in stats.items():
                         previous[metric] = max(previous.get(metric, 0), value)
-                b = baselines[key]
                 base_p = float(b["arm_a_branch_probability_restricted"])
                 p_a = float(score["branch_probability_a"])
                 if zero_strength_is_neutral and abs(p_a - base_p) > 1e-5:
@@ -584,24 +643,37 @@ def main():
                 lower = r.get("lower_observed_mean_arm") or ""
                 choice = label_a if p_a >= float(score["branch_probability_b"]) else label_b
                 human_p = p_a if human == label_a else float(score["branch_probability_b"]) if human == label_b else None
+                sequence_choice = label_a if score["sequence_probability_a"] >= score["sequence_probability_b"] else label_b
+                human_sequence_p = (score["sequence_probability_a"] if human == label_a else
+                                    score["sequence_probability_b"] if human == label_b else None)
+                more_sequence_p = (score["sequence_probability_a"] if more == label_a else
+                                   score["sequence_probability_b"] if more == label_b else "")
+                lower_sequence_p = (score["sequence_probability_a"] if lower == label_a else
+                                    score["sequence_probability_b"] if lower == label_b else "")
                 row = {k: "" for k in fields}
                 row.update({"unique_prompt_id": r["unique_prompt_id"], "experiment_id": r.get("experiment_id"),
                     "participant_group_id": r.get("participant_group_id"), "split": r.get("split"),
                     "horizon": r.get("horizon"), "information_condition": r.get("information_condition"),
                     "human_choice": human, "minitaur_choice": choice, "minitaur_choice_branch": choice,
+                    "minitaur_choice_sequence": sequence_choice,
                     "arm_a_original_label": label_a, "arm_b_original_label": label_b,
                     "arm_a_logit_at_branch": score["branch_logit_a"], "arm_b_logit_at_branch": score["branch_logit_b"],
                     "arm_a_branch_probability_restricted": p_a, "arm_b_branch_probability_restricted": score["branch_probability_b"],
                     "human_choice_branch_probability": human_p,
                     "human_choice_branch_nll": -math.log(max(human_p, 1e-300)) if human_p is not None else "",
+                    "human_choice_sequence_probability": human_sequence_p,
+                    "human_choice_sequence_nll": -math.log(max(human_sequence_p, 1e-300)) if human_sequence_p is not None else "",
                     "more_informative_arm": more,
                     "more_informative_arm_branch_probability": p_a if more == label_a else (score["branch_probability_b"] if more == label_b else ""),
+                    "more_informative_arm_sequence_probability": more_sequence_p,
                     "lower_observed_mean_arm": lower,
                     "lower_observed_mean_arm_branch_probability": p_a if lower == label_a else (score["branch_probability_b"] if lower == label_b else ""),
+                    "lower_observed_mean_arm_sequence_probability": lower_sequence_p,
                     "choice_branch_vocabulary_mass": score["branch_vocabulary_mass"],
                     "arm_a_sequence_logprob": score["sequence_logprob_a"], "arm_b_sequence_logprob": score["sequence_logprob_b"],
                     "arm_a_sequence_choice_probability": score["sequence_probability_a"], "arm_b_sequence_choice_probability": score["sequence_probability_b"],
                     "prompt_variant": a.prompt_variant, "prompt_token_length": score["prompt_token_length"],
+                    **scoring_metadata,
                     "model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
                     "inference_seconds": time.time()-started, "inference_status": "ok",
                     "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),

@@ -134,6 +134,27 @@ class SteeringSplitTests(unittest.TestCase):
         self.assertGreater(self.runner.paired_branch_kl(.5,.9),0)
         self.assertTrue(math.isfinite(self.runner.paired_branch_kl(1.0,0.0)))
 
+    def test_steering_token_metadata_comes_from_scorer_and_matches_baseline(self):
+        score={'candidate_ids_a':[8,13,4],'candidate_ids_b':[8,14], 'branch_index':1,
+            'branch_token_a':13,'branch_token_b':14,'branch_token_count_a':3,'branch_token_count_b':2,
+            'boundary_status':'stable_exact_concatenation','max_input_tokens':4096}
+        baseline={'arm_a_continuation_token_ids':'[8, 13, 4]','arm_b_continuation_token_ids':'[8, 14]',
+            'choice_branch_token_index':'1','choice_branch_arm_a_token_id':'13','choice_branch_arm_b_token_id':'14',
+            'choice_branch_token_count_a':'3','choice_branch_token_count_b':'2'}
+        values=self.runner.validated_scoring_metadata(score,[8,13,4],[8,14],1,baseline)
+        self.assertEqual(values['arm_a_continuation_token_ids'],'[8, 13, 4]')
+        self.assertEqual(values['arm_b_continuation_token_ids'],'[8, 14]')
+        self.assertEqual(values['choice_branch_token_index'],1)
+        changed={**score,'candidate_ids_a':[8,99,4]}
+        with self.assertRaisesRegex(ValueError,'scorer arm A candidate token IDs'):
+            self.runner.validated_scoring_metadata(changed,[8,13,4],[8,14],1,baseline)
+        changed_baseline={**baseline,'choice_branch_token_index':'2'}
+        with self.assertRaisesRegex(ValueError,'branch index'):
+            self.runner.validated_scoring_metadata(score,[8,13,4],[8,14],1,changed_baseline)
+        changed_baseline={**baseline,'arm_b_continuation_token_ids':'[8, 15]'}
+        with self.assertRaisesRegex(ValueError,'baseline arm B candidate token IDs'):
+            self.runner.validated_scoring_metadata(score,[8,13,4],[8,14],1,changed_baseline)
+
 @unittest.skipIf(torch is None,"PyTorch is not installed")
 class ReconstructionOnlyTests(unittest.TestCase):
     def test_reconstruction_only_needs_no_feature_ids_and_keeps_dtype(self):
@@ -237,10 +258,45 @@ class AdditiveSteeringTests(unittest.TestCase):
         a=self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)
         b=self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode='add',direction_seed=10001,**kw)
         self.assertFalse(torch.allclose(a,b));self.assertTrue(torch.equal(a,self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)))
-        bf=self.intervene(self.sae,self.x.to(torch.bfloat16),[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)
-        self.assertEqual(bf.dtype,torch.bfloat16)
+        # In this deliberately tiny residual space, BF16 cannot attain the
+        # requested norm along the seeded direction; refuse to emit a false match.
+        with self.assertRaisesRegex(RuntimeError,'differs from target'):
+            self.intervene(self.sae,self.x.to(torch.bfloat16),[self.off],'random_direction',1.0,target_mode='add',direction_seed=10000,**kw)
         for tm,ds,msg in ((None,1,'target_mode'),('random_direction',1,'target_mode'),('add',None,'direction_seed')):
             with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off],'random_direction',1.0,target_mode=tm,direction_seed=ds,**kw)
+
+    def test_random_direction_matches_post_cast_norm_for_bf16_fp16_fp32(self):
+        from centaur_pipeline.steering import random_unit_direction, _random_direction_with_matched_realized_norm
+        torch.manual_seed(91)
+        for dtype in (torch.bfloat16,torch.float16,torch.float32):
+            with self.subTest(dtype=dtype):
+                x=(torch.randn(8,4096)*0.5+0.5).to(dtype)
+                intended=torch.full((8,1),0.0011,dtype=torch.float64)
+                target_direction=random_unit_direction(4096,4401).reshape(1,-1)
+                target=(x.double()+intended*target_direction).to(dtype)
+                target_norm=(target.double()-x.double()).norm(dim=-1,keepdim=True)
+                if dtype == torch.bfloat16:
+                    self.assertFalse(torch.allclose(target_norm,intended,atol=1e-8,rtol=0))
+                direction=random_unit_direction(4096,4402)
+                ctrl=_random_direction_with_matched_realized_norm(x,target_norm,direction)
+                realized=(ctrl.double()-x.double()).norm(dim=-1,keepdim=True)
+                self.assertEqual(ctrl.dtype,dtype)
+                self.assertTrue(torch.all((realized-target_norm).abs()<=1e-4))
+                again=_random_direction_with_matched_realized_norm(x,target_norm,direction)
+                self.assertTrue(torch.equal(ctrl,again))
+
+    def test_random_direction_zero_strength_and_unattainable_norm_fail_closed(self):
+        from centaur_pipeline.steering import random_unit_direction, _random_direction_with_matched_realized_norm
+        zero=torch.zeros((3,1),dtype=torch.float64)
+        x=torch.tensor([[0.5,1.0],[1.5,2.0]],dtype=torch.bfloat16)
+        self.assertTrue(torch.equal(_random_direction_with_matched_realized_norm(x,zero,random_unit_direction(2,3)),x))
+        x_bf16=self.x.to(torch.bfloat16)
+        neutral=self.intervene(self.sae,x_bf16,[self.off],'random_direction',0.0,target_mode='add',
+            direction_seed=10000,add_reference=[1.0],normalization_center=self.center,normalization_scale=self.scale)
+        self.assertTrue(torch.equal(neutral,x_bf16))
+        with self.assertRaisesRegex(RuntimeError,'differs from target by more than 0.0001'):
+            _random_direction_with_matched_realized_norm(torch.tensor([[1.0]],dtype=torch.bfloat16),
+                torch.tensor([[0.01]],dtype=torch.float64),random_unit_direction(1,3))
 
     def test_direction_control_settings_and_hook_records_delta_norm(self):
         extra,info=self.runner.resolve_direction_control('add',4,[7])

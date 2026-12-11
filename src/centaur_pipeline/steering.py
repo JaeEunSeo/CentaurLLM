@@ -2,11 +2,72 @@
 from __future__ import annotations
 import torch
 
+RANDOM_DIRECTION_NORM_ATOL = 1e-4
+
 def random_unit_direction(dim, seed):
     """Seeded unit vector in residual space (float64 on CPU, so it is identical on any device)."""
     gen=torch.Generator().manual_seed(int(seed))
     v=torch.randn(int(dim),generator=gen,dtype=torch.float64)
     return v/v.norm()
+
+def _random_direction_with_matched_realized_norm(x, target_norm, direction):
+    """Match the post-cast residual norm while keeping the seeded direction fixed.
+
+    Low-precision rounding can erase much of a small additive change. Search a
+    scalar along the same direction, measuring every candidate after casting
+    back to ``x.dtype``. If the dtype cannot represent a close match, fail
+    closed rather than emit a mislabeled norm-matched control.
+    """
+    flat = x.reshape(-1, x.shape[-1])
+    base = flat.to(torch.float64)
+    desired = target_norm.reshape(-1, 1).to(device=base.device, dtype=torch.float64)
+    direction = direction.reshape(1, -1).to(device=base.device, dtype=torch.float64)
+    zero_rows = desired.squeeze(-1) == 0
+    if torch.all(zero_rows):
+        return x
+
+    def candidate_at(scale):
+        candidate = (base + desired * scale * direction).to(dtype=x.dtype)
+        actual = (candidate.to(torch.float64) - base).norm(dim=-1, keepdim=True)
+        return candidate, actual
+
+    low = torch.zeros_like(desired)
+    high = torch.ones_like(desired)
+    _, high_norm = candidate_at(high)
+    # A row whose initial direction is rounded away needs a larger pre-cast
+    # displacement. This only adjusts the control, never the target activation.
+    for _ in range(12):
+        need_expand = (high_norm < desired) & ~zero_rows.unsqueeze(-1)
+        if not torch.any(need_expand):
+            break
+        high = torch.where(need_expand, high * 2, high)
+        _, high_norm = candidate_at(high)
+    if torch.any((high_norm < desired - RANDOM_DIRECTION_NORM_ATOL) & ~zero_rows.unsqueeze(-1)):
+        raise RuntimeError("Random-direction norm matching could not bracket the target after dtype casting")
+
+    for _ in range(40):
+        mid = (low + high) / 2
+        _, mid_norm = candidate_at(mid)
+        below = (mid_norm < desired) & ~zero_rows.unsqueeze(-1)
+        low = torch.where(below, mid, low)
+        high = torch.where((~below) & ~zero_rows.unsqueeze(-1), mid, high)
+
+    low_candidate, low_norm = candidate_at(low)
+    high_candidate, high_norm = candidate_at(high)
+    use_low = (desired - low_norm).abs() <= (desired - high_norm).abs()
+    matched = torch.where(use_low, low_candidate, high_candidate)
+    matched_norm = torch.where(use_low, low_norm, high_norm)
+    matched = torch.where(zero_rows.unsqueeze(-1), flat, matched)
+    mismatch = (matched_norm - desired).abs().squeeze(-1)
+    if torch.any(mismatch > RANDOM_DIRECTION_NORM_ATOL):
+        bad = torch.nonzero(mismatch > RANDOM_DIRECTION_NORM_ATOL).flatten().tolist()
+        errors = mismatch[bad].tolist()
+        raise RuntimeError(
+            "Random-direction realized residual norm differs from target by more "
+            f"than {RANDOM_DIRECTION_NORM_ATOL:g} after {x.dtype} casting "
+            f"(rows={bad}, absolute_errors={errors})"
+        )
+    return matched.reshape(x.shape)
 
 def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_value=None, replacement=None,
                      normalization_center=None, normalization_scale=None, add_reference=None,
@@ -41,9 +102,11 @@ def intervene_latent(sae, x, feature_ids, mode="amplify", strength=0.0, clamp_va
         target=intervene_latent(sae,x,feature_ids,target_mode,strength,clamp_value,replacement,
                                 normalization_center,normalization_scale,add_reference)
         flat=x.reshape(-1,x.shape[-1]).double()
-        norms=(target.reshape(-1,x.shape[-1]).double()-flat).norm(dim=-1,keepdim=True)
+        # Intended pre-cast intervention norm is not the scientific target:
+        # use the target's actual residual change after its own dtype cast.
+        target_norm=(target.reshape(-1,x.shape[-1]).double()-flat).norm(dim=-1,keepdim=True)
         u=random_unit_direction(x.shape[-1],direction_seed).to(flat.device)
-        return (flat+norms*u).reshape(x.shape).to(dtype=x.dtype)
+        return _random_direction_with_matched_realized_norm(x,target_norm,u)
     orig_shape=x.shape;orig_dtype=x.dtype
     param=next(sae.parameters());h=x.reshape(-1,x.shape[-1]).to(device=param.device,dtype=param.dtype)
     center=torch.zeros(h.shape[-1],device=h.device,dtype=h.dtype) if normalization_center is None else normalization_center.to(h)
