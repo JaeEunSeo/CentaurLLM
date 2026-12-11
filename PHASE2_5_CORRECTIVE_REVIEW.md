@@ -9,7 +9,7 @@ Work continued in the existing integration worktree:
 - Repository/worktree: `/Users/thed.w/Documents/ChatGPT/LLM Final project/centaur_review_pr11_pr12`
 - Branch: `review/pr11-pr12-integration`
 - Integration starting commit: `c580b07cd6239031815762eac468ddad6e47fb89`
-- Final source commit: `PHASE2_5_SOURCE_COMMIT_SHA` (local commit; no push or main merge)
+- Final source commit: `514e3245784a23ecacaefab983e4c0f9bfffe2fb` (local commit; no push or main merge)
 - Conda environment: `centaur-integration`
 
 No edits were made to the original repository, original PR branches, or main. No participant split or seed was changed. No Final data/behavior, GPU, production experiment, model-weight download, or actual steering evaluation was performed. The existing Phase 2 reports remain, with correction addenda where the earlier p-value/helper statements became stale.
@@ -104,4 +104,4 @@ Reports and plans:
 
 There is no measured GPU, model-loading, activation, SAE, or steering result yet. The local checks validate the code and fail-closed behavior only. The actual Final prompt syntax remains unverified until the separately authorized aggregate label audit is run. Matched-feature controls remain descriptive because they are not randomized exchangeable null samples. The bootstrap CI is context-weighted and may be unstable with few participant groups. Cognitive outputs describe a conditional choice policy and are not automatically psychological parameters.
 
-**READY FOR GPU VALIDATION.** Run only Gates A–E in `PHASE3_GPU_SMOKE_COMMANDS.md` using its approved non-protected fixtures. No Final/production evaluation is included, and passing every gate does not launch or authorize the main experiment. The local source commit is `PHASE2_5_SOURCE_COMMIT_SHA`; the final reporting commit SHA is provided in the handoff message after all commits are created.
+**READY FOR GPU VALIDATION.** Run only Gates A–E in `PHASE3_GPU_SMOKE_COMMANDS.md` using its approved non-protected fixtures. No Final/production evaluation is included, and passing every gate does not launch or authorize the main experiment. The local source commit is `514e3245784a23ecacaefab983e4c0f9bfffe2fb`; the reporting-only follow-up commit changes no source or test code. A post-commit clean-tree regression check is recorded in the handoff.

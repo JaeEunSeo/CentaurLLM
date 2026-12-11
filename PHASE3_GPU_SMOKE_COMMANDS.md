@@ -2,7 +2,7 @@
 
 **Purpose:** validate the committed integration code, model loading, sharding, chunked prefill, activation/SAE plumbing, and steering on approved non-protected smoke inputs. These commands do not run a production study or a Final evaluation.
 
-**Expected commit:** `PHASE2_5_FINAL_COMMIT_SHA` (replace with the SHA recorded in `PHASE2_5_CORRECTIVE_REVIEW.md`).
+**Expected commit:** `514e3245784a23ecacaefab983e4c0f9bfffe2fb` (replace with the SHA recorded in `PHASE2_5_CORRECTIVE_REVIEW.md`).
 
 ## Inputs and safety boundary
 
@@ -30,7 +30,7 @@ Run from `$PROJECT` with `centaur-integration` active (or use `conda run -n cent
 
 ```bash
 cd "$PROJECT"
-EXPECTED_SHA=PHASE2_5_FINAL_COMMIT_SHA
+EXPECTED_SHA=514e3245784a23ecacaefab983e4c0f9bfffe2fb
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
 test -z "$(git status --porcelain)"
 conda run -n centaur-integration python -V

@@ -2,7 +2,7 @@
 
 **Reviewed integration baseline:** `c580b07cd6239031815762eac468ddad6e47fb89`
 **Branch/worktree:** `review/pr11-pr12-integration` / `/Users/thed.w/Documents/ChatGPT/LLM Final project/centaur_review_pr11_pr12`
-**Final source commit:** recorded in `PHASE2_5_CORRECTIVE_REVIEW.md` after local commit.
+**Final source commit:** `514e3245784a23ecacaefab983e4c0f9bfffe2fb`.
 
 ## Matched-control p-value correction
 
