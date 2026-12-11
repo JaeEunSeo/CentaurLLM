@@ -1,0 +1,27 @@
+CentaurLLM Final Pre-Merge Corrective Patch — Test Results
+Branch: review/pr11-pr12-integration
+Starting HEAD: 3601830319364e529f03491dc054083e7ebc19e9
+Source commit: d3055fb731bc69035e2765a9c13b4de4d30c8aaf
+Environment: centaur-integration
+
+Command: python -m unittest discover -s tests -v
+Result: PASS — 111 tests, 0 failures/errors.
+
+Command: python -m unittest tests.test_steering_runner -v
+Result: PASS — 23 tests, 0 failures/errors.
+
+Added regression coverage:
+- Scorer token IDs and branch index serialize from actual score fields.
+- Scorer and paired-baseline token metadata mismatches fail closed.
+- BF16, FP16, and FP32 synthetic residuals compare actual post-cast norms at width 4096.
+- BF16 small-dimension and one-coordinate unattainable norms fail closed at existing 1e-4 tolerance.
+- Seeded direction is deterministic; output dtype is preserved.
+- Zero-strength random direction returns the original activation exactly.
+
+Command: python -m compileall -q scripts src tests
+Result: PASS.
+
+Command: git diff --check
+Result: PASS.
+
+GPU validation: NOT RUN. No model or experiment was run during this corrective patch.

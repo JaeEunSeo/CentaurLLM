@@ -1,0 +1,63 @@
+{
+  "add_zero": {
+    "contexts": 16,
+    "token_metadata": "PASS",
+    "max_branch_difference": 0.0,
+    "max_sequence_difference": 0.0,
+    "min_residual_delta_l2": 0.0,
+    "max_residual_delta_l2": 0.0,
+    "nonzero_rows": 0
+  },
+  "clamp_zero": {
+    "contexts": 16,
+    "token_metadata": "PASS",
+    "max_branch_difference": 0.0,
+    "max_sequence_difference": 0.0,
+    "min_residual_delta_l2": 0.0,
+    "max_residual_delta_l2": 0.0,
+    "nonzero_rows": 0
+  },
+  "add_positive": {
+    "contexts": 16,
+    "token_metadata": "PASS",
+    "max_branch_difference": 0.031209373373754623,
+    "max_sequence_difference": 0.08869296318087705,
+    "min_residual_delta_l2": 0.001074769883416593,
+    "max_residual_delta_l2": 0.0012116699945181608,
+    "nonzero_rows": 16
+  },
+  "clamp_positive": {
+    "contexts": 16,
+    "token_metadata": "PASS",
+    "max_branch_difference": 0.031209373373754623,
+    "max_sequence_difference": 0.08869296318087705,
+    "min_residual_delta_l2": 0.001074769883416593,
+    "max_residual_delta_l2": 0.0012116699945181608,
+    "nonzero_rows": 16
+  },
+  "matched_feature": {
+    "contexts": 16,
+    "token_metadata": "PASS",
+    "max_branch_difference": 0.031209373373754623,
+    "max_sequence_difference": 0.06436531498732634,
+    "min_residual_delta_l2": 0.0013412423431873322,
+    "max_residual_delta_l2": 0.0015302358660846949,
+    "nonzero_rows": 16
+  },
+  "random_direction": {
+    "contexts": 16,
+    "token_metadata": "PASS",
+    "max_branch_difference": 0.027823834509338674,
+    "max_sequence_difference": 0.049028195905687744,
+    "min_residual_delta_l2": 0.0010768225183710456,
+    "max_residual_delta_l2": 0.0012091760290786624,
+    "nonzero_rows": 16
+  },
+  "random_direction_norm_matching": {
+    "max_absolute_difference": 7.323455065488815e-06,
+    "mean_absolute_difference": 1.5353580238297582e-06,
+    "max_relative_difference": 0.006135898027125609,
+    "tolerance": 0.0001,
+    "pass": true
+  }
+}

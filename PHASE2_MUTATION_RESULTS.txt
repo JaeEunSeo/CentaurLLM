@@ -1,0 +1,30 @@
+CentaurLLM Phase 2 mutation audit
+Date: 2026-12-11 Asia/Seoul
+Command: conda run -n centaur-integration python tests/mutation_check.py
+Integration revision: c580b07cd6239031815762eac468ddad6e47fb89
+
+Unmutated baseline: PASS
+
+All mutants were killed (19/19):
+  cog-no-finite-check
+  cog-expected-nan-allowed
+  cog-alpha-always-identifiable
+  cog-unfitted-bias-as-zero
+  cog-no-all-zero-guard
+  cog-unidentified-alpha-as-zero
+  controls-frozen-fingerprint-skipped
+  steering-frozen-fingerprint-skipped
+  steering-controls-fingerprint-skipped
+  controls-target-rank-not-reported
+  fit-nonfinite-parsed
+  fit-no-missing-column-check
+  fit-no-label-check
+  fit-errors-ignored
+  fit-info-sign-flipped
+  fit-no-target-choice-fallback
+  steer-no-cast-to-sae-dtype
+  steer-delta-not-cast-back
+  steer-reconstruction-not-cast-back
+
+The mutation runner executes the synthetic cognitive suite plus matched-control
+and strength-selection tests. Mutations are applied only to temporary copies.
