@@ -52,7 +52,7 @@ Steering computes SAE latent changes and maps decoder differences back to the re
 
 ## Behavioral and cognitive analyses
 
-Behavioral comparisons are paired by prompt and clustered by participant group. Wilson-style choice model is `P(A)=sigmoid((ΔR + αΔI + βΔside)/σ)`. Model probability fitting uses expected-probability cross entropy; human choices use Bernoulli maximum likelihood. The code explicitly marks side mapping as unresolved unless verified from transcript label/position coding. Parameters from the model's prompts describe its conditional policy and are not automatically human cognitive parameters.
+Behavioral comparisons are paired by prompt and clustered by participant group. Wilson-style choice model is `P(A)=sigmoid((ΔR + αΔI + first_label_bias)/σ)`. Transcripts carry no left/right position, so Wilson et al.'s spatial side bias is replaced by `first_label_bias`, a bias toward arm A, the label named first in the instructions ("labeled X and Y"); positive values favour arm A. `fit_wilson_model.py --bias-term first_label` (default) fits it; `--bias-term none` omits it. Model probability fitting uses expected-probability cross entropy; human choices use Bernoulli maximum likelihood. The information bonus α is reported as not identifiable in Equal Information games. Parameters from the model's prompts describe its conditional policy and are not automatically human cognitive parameters.
 
 ## Provisional decisions
 
