@@ -1,0 +1,109 @@
+"""CPU-only tests for the steering runner's split guard and splice-in mode. Never load Minitaur."""
+import importlib.util, math, sys, unittest
+from pathlib import Path
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'src'))
+sys.path.insert(0,str(ROOT/'artifacts/minitaur_baseline'))
+try: import torch
+except ImportError: torch=None
+
+def load_runner():
+    spec=importlib.util.spec_from_file_location('evaluate_steering',ROOT/'scripts/evaluate_steering.py')
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+
+def ctx(i,split,**kw):
+    return {'unique_prompt_id':f'p{i}','split':split,'is_psych101_test':'False','is_exact_test_provenance_transcript':'False',**kw}
+
+@unittest.skipIf(torch is None,"PyTorch is not installed")
+class SteeringSplitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.runner=load_runner()
+
+    def setUp(self):
+        rows=[ctx(1,'Final Steering Evaluation'),ctx(2,'Feature Validation'),ctx(3,'Feature Validation',is_psych101_test='True'),
+              ctx(4,'Feature Discovery'),ctx(5,'SAE Training'),ctx(6,'Feature Validation')]
+        self.contexts={r['unique_prompt_id']:r for r in rows}
+        self.baselines={(f'p{i}','full_prefix'):{} for i in range(1,6)}   # p6 has no baseline row
+
+    def ids(self,**kw):
+        return [r['unique_prompt_id'] for r in self.runner.select_eligible_steering_contexts(self.contexts,self.baselines,'full_prefix',**kw)]
+
+    def test_default_split_is_final_only(self):
+        self.assertEqual(self.ids(),['p1'])
+
+    def test_feature_validation_split_excludes_final_holdout_and_unpaired_rows(self):
+        self.assertEqual(self.ids(split='Feature Validation'),['p2'])
+
+    def test_discovery_and_sae_training_splits_are_refused(self):
+        for split in ('Feature Discovery','SAE Training','final_steering_evaluation'):
+            with self.assertRaisesRegex(ValueError,'Steering split must be one of'):self.ids(split=split)
+
+    def test_paired_branch_kl(self):
+        self.assertEqual(self.runner.paired_branch_kl(.3,.3),0.0)
+        self.assertAlmostEqual(self.runner.paired_branch_kl(.5,.9),.5*math.log(.5/.9)+.5*math.log(.5/.1),places=12)
+        self.assertGreater(self.runner.paired_branch_kl(.5,.9),0)
+        self.assertTrue(math.isfinite(self.runner.paired_branch_kl(1.0,0.0)))
+
+@unittest.skipIf(torch is None,"PyTorch is not installed")
+class ReconstructionOnlyTests(unittest.TestCase):
+    def test_reconstruction_only_needs_no_feature_ids_and_keeps_dtype(self):
+        from centaur_pipeline.sae import SparseAutoencoder,normalize_fit
+        from centaur_pipeline.steering import intervene_latent
+        torch.manual_seed(3);x=torch.randn(5,12);_,center,scale=normalize_fit(x);sae=SparseAutoencoder(12,24,top_k=4)
+        with torch.no_grad():expect=center+scale*sae.decode(sae.encode((x-center)/scale))
+        out=intervene_latent(sae,x,[],'reconstruction_only',normalization_center=center,normalization_scale=scale)
+        self.assertTrue(torch.allclose(out,expect,atol=1e-6))
+        xb=x.to(torch.bfloat16)
+        self.assertEqual(intervene_latent(sae,xb,[],'reconstruction_only',normalization_center=center,normalization_scale=scale).dtype,torch.bfloat16)
+        with self.assertRaisesRegex(ValueError,'At least one target feature'):intervene_latent(sae,x,[],'ablate',1.0)
+
+@unittest.skipIf(torch is None,"PyTorch is not installed")
+class AdditiveSteeringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):cls.runner=load_runner()
+
+    def setUp(self):
+        from centaur_pipeline.sae import SparseAutoencoder,normalize_fit
+        from centaur_pipeline.steering import intervene_latent
+        self.intervene=intervene_latent
+        torch.manual_seed(11);self.x=torch.randn(6,12)*3+1;_,self.center,self.scale=normalize_fit(self.x)
+        self.sae=SparseAutoencoder(12,24,top_k=2)
+        with torch.no_grad():z=self.sae.encode((self.x-self.center)/self.scale)
+        self.off=[i for i in range(24) if not bool((z[:,i]>0).any())][0]   # inactive in every row
+
+    def test_add_moves_inactive_feature_by_reference_times_decoder_column(self):
+        ref=torch.tensor([2.5]);out=self.intervene(self.sae,self.x,[self.off],'add',.8,add_reference=ref,
+            normalization_center=self.center,normalization_scale=self.scale)
+        expect=self.scale*(.8*2.5)*self.sae.decoder.weight[:,self.off].detach()
+        self.assertTrue(torch.allclose(out-self.x,expect.expand_as(self.x),atol=1e-5))
+        amp=self.intervene(self.sae,self.x,[self.off],'amplify',.8,normalization_center=self.center,normalization_scale=self.scale)
+        self.assertTrue(torch.allclose(amp,self.x,atol=1e-6))       # multiplicative amplify cannot move an off feature
+        zero=self.intervene(self.sae,self.x,[self.off],'add',0.0,add_reference=ref,normalization_center=self.center,normalization_scale=self.scale)
+        self.assertTrue(torch.allclose(zero,self.x,atol=1e-6))
+
+    def test_add_keeps_bf16_dtype(self):
+        out=self.intervene(self.sae,self.x.to(torch.bfloat16),[self.off],'add',1.0,add_reference=[1.0],
+            normalization_center=self.center,normalization_scale=self.scale)
+        self.assertEqual(out.dtype,torch.bfloat16)
+
+    def test_add_rejects_missing_or_invalid_reference(self):
+        for ref,msg in ((None,'requires add_reference'),([1.0,2.0],'one value per target'),([float('nan')],'finite and positive'),([0.0],'finite and positive')):
+            with self.assertRaisesRegex(ValueError,msg):self.intervene(self.sae,self.x,[self.off],'add',1.0,add_reference=ref)
+
+    def test_additive_reference_reads_feature_stats_and_residual_units(self):
+        stats={'max':torch.full((24,),2.0),'p99':torch.full((24,),1.5)};stats['max'][3]=0.0;stats['p99'][3]=float('nan')
+        ckpt={'feature_stats':stats,'normalization':{'center':self.center,'scale':self.scale}}
+        ref,resid=self.runner.additive_reference(self.sae,ckpt,[1,5],'p99')
+        self.assertTrue(torch.equal(ref,torch.tensor([1.5,1.5])))
+        # unit-norm decoder columns and a shared scalar scale: residual move = scale * reference
+        self.assertTrue(torch.allclose(resid,1.5*self.scale[0]*torch.ones(2),atol=1e-5))
+        with self.assertRaisesRegex(ValueError,r'Features \[3\]'):self.runner.additive_reference(self.sae,ckpt,[1,3],'max')
+        with self.assertRaisesRegex(ValueError,'no feature_stats'):self.runner.additive_reference(self.sae,{},[1],'max')
+
+    def test_intervention_step_must_be_branch_step_for_opening_delimiter(self):
+        self.runner.check_intervention_step('opening_delimiter',1)
+        self.runner.check_intervention_step('prompt_last',3)
+        with self.assertRaisesRegex(ValueError,'not the branch step'):self.runner.check_intervention_step('opening_delimiter',2)
+
+if __name__=='__main__':unittest.main()

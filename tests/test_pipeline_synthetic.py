@@ -12,7 +12,7 @@ except ImportError: torch=None
 from centaur_pipeline.cognitive import choice_probability,fit_wilson_model,recover_parameters
 from centaur_pipeline.behavior import paired_intervention_summary
 from centaur_pipeline.discovery import benjamini_hochberg
-from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest
+from centaur_pipeline.provenance import make_run_manifest,write_or_validate_manifest,write_or_validate_run_lock
 from result_storage import merge_result_shards
 
 @unittest.skipIf(torch is None,"PyTorch is not installed; synthetic model integration needs CPU PyTorch")
@@ -67,6 +67,7 @@ class TinyModelIntegration(unittest.TestCase):
                 if position_ids is None:
                     position_ids=torch.arange(past_length,past_length+input_ids.shape[1],device=input_ids.device).unsqueeze(0)
                 self.call_trace.append({'input_ids':input_ids.detach().cpu().tolist(),
+                  'input_device':str(input_ids.device),
                   'past_key_values_is_none':past_key_values is None,
                   'attention_mask':None if attention_mask is None else attention_mask.detach().cpu().tolist(),
                   'position_ids':position_ids.detach().cpu().tolist()})
@@ -80,6 +81,7 @@ class TinyModelIntegration(unittest.TestCase):
                 super().__init__();self.model=Backbone(8);self.lm_head=torch.nn.Linear(8,130,bias=False)
                 self.config=type('Config',(),{'max_position_embeddings':4096})()
             def forward(self,input_ids,**kwargs):return self.model(input_ids,**kwargs)
+            def get_input_embeddings(self):return self.model.embed
         torch.manual_seed(5);return LM().eval()
 
     def naive_seq_logprob(self,model,tok,prompt,candidate):
@@ -108,6 +110,14 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertTrue(0<score['branch_probability_a']<1)
         self.assertTrue(0<score['branch_probability_b']<1)
         self.assertTrue(0<score['branch_vocabulary_mass']<=1)
+
+    def test_single_device_full_prefill_defaults_match_explicit_legacy_call(self):
+        tok=self.make_tokenizer();args=('Psych task. You press',' <<A>>',' <<B>>','cpu',4096)
+        implicit=self.score(self.make_lm(),tok,*args)
+        explicit=self.score(self.make_lm(),tok,*args,prefill_mode='full',prefill_chunk_size=512)
+        self.assertEqual(implicit['candidate_ids_a'],explicit['candidate_ids_a'])
+        self.assertAlmostEqual(implicit['branch_probability_a'],explicit['branch_probability_a'],places=7)
+        self.assertEqual(implicit['prefill_forward_count'],1)
 
     def test_chunked_prefill_matches_full_scoring_and_preserves_cache_positions(self):
         prompt='Psych task. You press';candidate_a=' <<A>>';candidate_b=' <<B>>'
@@ -152,6 +162,141 @@ class TinyModelIntegration(unittest.TestCase):
             self.assertTrue(lm_head_shapes)
             self.assertTrue(all(shape==(1,8) for shape in lm_head_shapes))
 
+    def test_full_and_chunked_activation_extraction_match_exact_target_token(self):
+        from centaur_pipeline.activation import extract_one
+        tok=self.make_tokenizer();prompt='long synthetic prompt across chunks'
+        for token_position in ('prompt_last','opening_delimiter'):
+            full,_=extract_one(self.make_lm(),tok,prompt,[0],token_position)
+            for chunk_size in (1,3,7):
+                chunked,info=extract_one(self.make_lm(),tok,prompt,[0],token_position,
+                    prefill_mode='chunked',prefill_chunk_size=chunk_size)
+                self.assertTrue(torch.allclose(full[0],chunked[0],atol=1e-6,rtol=1e-6))
+                self.assertEqual(info['selected_token_index'],info['input_token_count']-1)
+                self.assertEqual(info['prefill_mode'],'chunked')
+
+    def test_chunked_steering_hooks_fire_once_at_target_token_call(self):
+        prompt='synthetic prompt';tok=self.make_tokenizer();a=' <<A>>';b=' <<B>>'
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        for token_position in ('prompt_last','opening_delimiter'):
+            model=self.make_lm();sae=SparseAutoencoder(8,16,top_k=2)
+            ids=tok(prompt,add_special_tokens=True).input_ids
+            prefill_calls=math.ceil(len(ids)/4)
+            expected=prefill_calls-1 if token_position=='prompt_last' else prefill_calls
+            with SAESteeringHook(model,0,sae,[0],'amplify',0.0,token_index=-1,
+                                 apply_on_call=expected) as hook:
+                score=self.score(model,tok,prompt,a,b,'cpu',4096,
+                    prefill_mode='chunked',prefill_chunk_size=4)
+            hook.assert_applied_once(expected)
+            self.assertGreaterEqual(hook.calls,score['prefill_forward_count']+1)
+            self.assertEqual(hook.applied_calls,[expected])
+
+    def test_nonzero_steering_matches_full_and_chunked_at_both_target_positions(self):
+        from centaur_pipeline.activation import extract_one
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        tok=self.make_tokenizer(delimiter_anywhere=True)
+        prompt='synthetic prompt across chunk boundaries';candidate_a=' <<A>>';candidate_b=' <<B>>'
+        chunk_size=5
+        for token_position in ('prompt_last','opening_delimiter'):
+            runs={}
+            for prefill_mode in ('full','chunked'):
+                model=self.make_lm();sae=SparseAutoencoder(8,16,top_k=4)
+                extracted,_=extract_one(model,tok,prompt,[0],token_position,
+                    prefill_mode=prefill_mode,prefill_chunk_size=chunk_size)
+                prompt_ids=tok(prompt,add_special_tokens=True).input_ids
+                prefill_calls=(math.ceil(len(prompt_ids)/chunk_size) if prefill_mode=='chunked' else 1)
+                expected_call=(prefill_calls-1 if token_position=='prompt_last' else prefill_calls)
+                before=[];after=[]
+                def capture(target):
+                    seen={'n':0}
+                    def hook(_module,_inputs,output):
+                        call=seen['n'];seen['n']+=1
+                        if call==expected_call:
+                            hidden=output[0] if isinstance(output,tuple) else output
+                            target.append(hidden[:,-1,:].detach().cpu())
+                    return hook
+                before_handle=model.model.layers[0].register_forward_hook(capture(before))
+                try:
+                    with SAESteeringHook(model,0,sae,list(range(16)),'ablate',1.0,
+                                         token_index=-1,apply_on_call=expected_call) as steering_hook:
+                        after_handle=model.model.layers[0].register_forward_hook(capture(after))
+                        try:
+                            score=self.score(model,tok,prompt,candidate_a,candidate_b,'cpu',4096,
+                                prefill_mode=prefill_mode,prefill_chunk_size=chunk_size)
+                        finally:
+                            after_handle.remove()
+                    steering_hook.assert_applied_once(expected_call)
+                finally:
+                    before_handle.remove()
+                self.assertEqual(len(before),1);self.assertEqual(len(after),1)
+                self.assertTrue(torch.allclose(before[0].squeeze(0),extracted[0],atol=1e-6,rtol=1e-6))
+                self.assertGreater(float((after[0]-before[0]).abs().max()),1e-7)
+                runs[prefill_mode]=(score,before[0],after[0],after[0]-before[0])
+            full,chunked=runs['full'],runs['chunked']
+            self.assertEqual(full[0]['branch_index'],chunked[0]['branch_index'])
+            self.assertAlmostEqual(full[0]['branch_probability_a'],chunked[0]['branch_probability_a'],delta=1e-5)
+            self.assertTrue(torch.allclose(full[1],chunked[1],atol=1e-6,rtol=1e-6))
+            self.assertTrue(torch.allclose(full[2],chunked[2],atol=1e-6,rtol=1e-6))
+            self.assertTrue(torch.allclose(full[3],chunked[3],atol=1e-6,rtol=1e-6))
+
+    def test_opening_delimiter_extraction_matches_steering_delimiter_forward(self):
+        from centaur_pipeline.activation import extract_one
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        tok=self.make_tokenizer(delimiter_anywhere=True);prompt='delimiter alignment prompt'
+        model=self.make_lm()
+        extracted,_=extract_one(model,tok,prompt,[0],'opening_delimiter')
+        sae=SparseAutoencoder(8,16,top_k=4);observed=[]
+        calls={'n':0}
+        def capture(_module,_inputs,output):
+            call=calls['n'];calls['n']+=1
+            if call==1:
+                hidden=output[0] if isinstance(output,tuple) else output
+                observed.append(hidden[:,-1,:].detach().cpu())
+        handle=model.model.layers[0].register_forward_hook(capture)
+        try:
+            with SAESteeringHook(model,0,sae,[0],'amplify',0.0,token_index=-1,apply_on_call=1) as hook:
+                self.score(model,tok,prompt,' <<A>>',' <<B>>','cpu',4096)
+            hook.assert_applied_once(1)
+        finally:
+            handle.remove()
+        self.assertEqual(len(observed),1)
+        self.assertTrue(torch.allclose(extracted[0],observed[0].squeeze(0),atol=1e-6,rtol=1e-6))
+
+    def test_activation_inputs_use_embedding_device(self):
+        from centaur_pipeline.activation import extract_one
+        model=self.make_lm();tok=self.make_tokenizer()
+        extract_one(model,tok,'device check',[0],'prompt_last')
+        self.assertTrue(model.model.call_trace)
+        self.assertTrue(all(call['input_device']==str(model.get_input_embeddings().weight.device)
+                            for call in model.model.call_trace))
+
+    def test_activation_resume_rejects_prefill_manifest_mismatch(self):
+        from centaur_pipeline.activation import extract_dataset
+        tok=self.make_tokenizer();row={'unique_prompt_id':'p1','split':'SAE Training','p':'context'}
+        with tempfile.TemporaryDirectory() as d:
+            kwargs=dict(rows=[row],layer_indices=[0],prompt_column='p',variant='full_prefix',
+                split='SAE Training',token_position='prompt_last',output_dir=d,model_id='tiny',
+                model_revision='r1',dtype='float32',device='cpu',input_data_fingerprint='abc')
+            extract_dataset(self.make_lm(),tok,model_sharding='single',prefill_mode='full',**kwargs)
+            manifest=Path(d)/'activation_run_shard_0.manifest.json'
+            before=manifest.read_text()
+            with self.assertRaisesRegex(ValueError,'manifest mismatch'):
+                extract_dataset(self.make_lm(),tok,model_sharding='single',prefill_mode='chunked',
+                    prefill_chunk_size=2,**kwargs)
+            self.assertEqual(manifest.read_text(),before)
+
+    def test_zero_strength_hook_preserves_baseline_branch_probability(self):
+        from centaur_pipeline.steering import SAESteeringHook
+        from centaur_pipeline.sae import SparseAutoencoder
+        tok=self.make_tokenizer();prompt='short prompt';a=' <<A>>';b=' <<B>>'
+        baseline=self.score(self.make_lm(),tok,prompt,a,b,'cpu',4096)
+        model=self.make_lm();sae=SparseAutoencoder(8,16,top_k=2)
+        with SAESteeringHook(model,0,sae,[0],'amplify',0.0,token_index=-1,apply_on_call=1) as hook:
+            steered=self.score(model,tok,prompt,a,b,'cpu',4096)
+        hook.assert_applied_once(1)
+        self.assertAlmostEqual(steered['branch_probability_a'],baseline['branch_probability_a'],places=7)
     def test_activation_position_and_hook_lifecycle(self):
         model=self.make_lm();tok=self.make_tokenizer();prompt='context You press'
         acts,meta=self.extract(model,tok,prompt,[0],'opening_delimiter',' <<','cpu')
@@ -250,7 +395,38 @@ class TinyModelIntegration(unittest.TestCase):
         self.assertTrue(torch.allclose(stepped,x[:3],atol=1e-6))
         self.assertTrue(torch.isfinite(recon).all())
 
+    def test_intervention_accepts_bf16_activations_with_float32_sae(self):
+        # Minitaur runs in bf16 while SAE checkpoints are float32.
+        torch.manual_seed(5);x=torch.randn(4,12);_,center,scale=self.normalize_fit(x);sae=self.SAE(12,24,top_k=4)
+        xb=x.to(torch.bfloat16)
+        self.assertEqual(next(sae.parameters()).device,xb.device)
+        self.assertEqual(next(sae.parameters()).dtype,torch.float32)
+        zero=self.intervene(sae,xb,[1],'amplify',0.0,normalization_center=center,normalization_scale=scale)
+        self.assertEqual(zero.dtype,torch.bfloat16);self.assertTrue(torch.equal(zero,xb))
+        ablated=self.intervene(sae,xb,list(range(24)),'ablate',1.0,normalization_center=center,normalization_scale=scale)
+        self.assertEqual(ablated.dtype,torch.bfloat16);self.assertEqual(ablated.shape,xb.shape)
+        self.assertTrue(torch.isfinite(ablated.float()).all());self.assertFalse(torch.equal(ablated,xb))
+        recon=self.intervene(sae,xb,[1],'reconstruction_only',normalization_center=center,normalization_scale=scale)
+        self.assertEqual(recon.dtype,torch.bfloat16)
+
 class StatisticalAndManifestTests(unittest.TestCase):
+    def test_activation_extraction_defaults_to_local_model_files(self):
+        spec=importlib.util.spec_from_file_location('extract_activations_policy',ROOT/'scripts/extract_activations.py')
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        parser=module.argparse.ArgumentParser();module.add_local_model_loading_options(parser)
+        self.assertTrue(parser.parse_args([]).local_files_only)
+        self.assertFalse(parser.parse_args(['--allow-network-model-download']).local_files_only)
+
+    def test_gpu_pair_validation_supports_only_disjoint_supported_layouts(self):
+        from centaur_pipeline.gpu_config import parse_gpu_ids,validate_gpu_configuration
+        self.assertEqual(validate_gpu_configuration([0,1],'single',4),[(0,),(1,)])
+        self.assertEqual(validate_gpu_configuration([0,1],'two-gpu',4),[(0,1)])
+        self.assertEqual(validate_gpu_configuration([0,1,2,3],'two-gpu',4),[(0,1),(2,3)])
+        for ids,mode in (([0,0],'single'),([0,1,2],'two-gpu'),([0,1,2,3,4,5],'two-gpu')):
+            with self.assertRaises(ValueError):validate_gpu_configuration(ids,mode,8)
+        with self.assertRaises(ValueError):parse_gpu_ids('0 x')
+        with self.assertRaises(ValueError):validate_gpu_configuration([0,4],'single',4)
+
     def test_cognitive_parameter_recovery_and_expected_likelihood(self):
         result=recover_parameters(n=2500,seed=23)
         self.assertTrue(result['fit']['success'])
@@ -263,24 +439,93 @@ class StatisticalAndManifestTests(unittest.TestCase):
             path=Path(d)/'run.json';m=make_run_manifest({'dtype':'bf16','seed':42},{'data':'abc'});write_or_validate_manifest(path,m)
             write_or_validate_manifest(path,m)
             with self.assertRaises(ValueError):write_or_validate_manifest(path,make_run_manifest({'dtype':'fp16','seed':42},{'data':'abc'}))
+    def test_pipeline_run_lock_refuses_changed_config_and_unmanifested_outputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/'run';path=root/'role_b_pipeline.manifest.json'
+            write_or_validate_run_lock(path,{'prefill':'chunked','revision':'r1'},{'contexts':'abc'})
+            write_or_validate_run_lock(path,{'prefill':'chunked','revision':'r1'},{'contexts':'abc'})
+            with self.assertRaisesRegex(ValueError,'manifest mismatch'):
+                write_or_validate_run_lock(path,{'prefill':'full','revision':'r1'},{'contexts':'abc'})
+            legacy=Path(d)/'legacy';legacy.mkdir();(legacy/'layer_selection.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError,'no manifest'):
+                write_or_validate_run_lock(legacy/'role_b_pipeline.manifest.json',{}, {})
     def test_participant_bootstrap_and_fdr_are_bounded(self):
         from centaur_pipeline.behavior import bootstrap_mean_ci
         r=bootstrap_mean_ci([0.1,0.2,0.3,0.4],['a','a','b','b'],n_boot=100,seed=2)
         self.assertLessEqual(r['ci_low'],r['mean']);self.assertGreaterEqual(r['ci_high'],r['mean'])
         q=benjamini_hochberg([.001,.02,.5]);self.assertTrue(np.all((q>=0)&(q<=1)))
-    def test_discovery_uses_validated_splits_and_cluster_intervals(self):
+    def _c06_meta(self,n_groups=16,per=6,seed=0):
         import pandas as pd
+        rng=np.random.default_rng(seed);rows=[]
+        for split,prefix in (('Feature Discovery','d'),('Feature Validation','v')):
+            for gi in range(n_groups):
+                for h in (1,6):
+                    for cond in ('Unequal Information','Equal Information'):
+                        for _ in range(per):
+                            rows.append({'split':split,'participant_group_id':f'{prefix}{gi}','horizon':h,'information_condition':cond,
+                              'experiment_id':'e1','prompt_token_length':float(rng.integers(500,900)),
+                              'reward_mean_difference':float(rng.normal()),'arm_a_original_label':'F','arm_b_original_label':'J',
+                              'more_informative_arm':(str(rng.choice(['F','J'])) if cond=='Unequal Information' else '')})
+        return pd.DataFrame(rows),rng
+    def test_discovery_rejects_bad_inputs(self):
         from centaur_pipeline.discovery import discover_feature_associations
-        x=np.linspace(-2,2,60);y=x+np.sin(x)*.05
-        meta=pd.DataFrame({'split':['Feature Discovery']*30+['Feature Validation']*30,
-          'y':np.r_[y[:30],y[30:]],'participant_group_id':[f'p{i//3}' for i in range(30)]*2})
-        out=discover_feature_associations(np.r_[x[:30],x[30:]][:,None],meta,
-          outcomes=('y',),nuisance=(),n_boot=80,seed=4)
-        self.assertEqual(len(out),1);self.assertTrue(out[0]['discovery_candidate'])
-        self.assertLess(out[0]['discovery_cluster_bootstrap_ci_low'],out[0]['discovery_r'])
-        self.assertGreater(out[0]['discovery_cluster_bootstrap_ci_high'],out[0]['discovery_r'])
+        meta,rng=self._c06_meta(n_groups=3,per=2);n=len(meta)
+        meta['more_informative_arm_choice_probability']=rng.normal(size=n)
+        with self.assertRaisesRegex(ValueError,'Missing outcome columns'):      # C-04
+            discover_feature_associations(np.ones((n,1)),meta)
+        meta['lower_observed_mean_arm_choice_probability']=rng.normal(size=n)
+        with self.assertRaisesRegex(ValueError,'participant_group_id'):         # 그룹 없이 행 단위 검정 금지
+            discover_feature_associations(np.ones((n,1)),meta.drop(columns='participant_group_id'))
+        with self.assertRaises(TypeError):                                       # 예전 tuple 형식 금지
+            discover_feature_associations(np.ones((n,1)),meta,outcomes=('more_informative_arm_choice_probability',))
         meta.loc[0,'split']='Final Steering Evaluation'
-        with self.assertRaises(ValueError):discover_feature_associations(np.ones((60,1)),meta,outcomes=('y',),nuisance=())
+        with self.assertRaises(ValueError):discover_feature_associations(np.ones((n,1)),meta)
+    def test_add_delta_r_signs(self):
+        import pandas as pd
+        from centaur_pipeline.discovery import add_delta_r
+        m=add_delta_r(pd.DataFrame({'reward_mean_difference':[2.,2.,-3.],'more_informative_arm':['F','J',''],
+                                    'arm_a_original_label':['F','F','F']}))
+        np.testing.assert_allclose(m['directed_delta_r'].to_numpy(),[2.,-2.,np.nan])   # 덜 본 arm − 많이 본 arm
+        np.testing.assert_allclose(m['random_delta_r'].to_numpy(),[-2.,-2.,-3.])       # −|rmd|
+    def test_discovery_c06_horizon_split_bh_difference_and_validation(self):
+        from centaur_pipeline.discovery import discover_feature_associations
+        meta,rng=self._c06_meta();n=len(meta)
+        f=rng.normal(size=(n,5));h6=(meta['horizon']==6).to_numpy();h1=~h6
+        disc=(meta['split']=='Feature Discovery').to_numpy();unequal=(meta['information_condition']=='Unequal Information').to_numpy()
+        y=(.8*f[:,0]*h6                                  # f0: H6에서만 → 후보, validation 통과
+           +.8*f[:,1]                                    # f1: 두 horizon 모두 → BH는 통과, 차이 조건에서 탈락
+           +.8*f[:,2]*np.where(disc,h6,h1)               # f2: validation에서 H1로 뒤집힘 → validation 탈락
+           +rng.normal(scale=.5,size=n))                 # f3, f4: 잡음
+        meta['more_informative_arm_choice_probability']=np.where(unequal,y,np.nan)
+        meta['lower_observed_mean_arm_choice_probability']=rng.normal(size=n)
+        out=discover_feature_associations(f,meta,n_boot=200)
+        self.assertEqual(len(out),5*2);self.assertEqual({r['outcome'] for r in out},{'directed','random'})  # horizon은 outcome 아님
+        d={r['feature_id']:r for r in out if r['outcome']=='directed'}
+        self.assertTrue(d[0]['discovery_candidate']);self.assertGreater(d[0]['discovery_delta_ci_low'],0)
+        self.assertTrue(d[0]['validation_passed'])
+        self.assertTrue(d[1]['discovery_bh_passed']);self.assertFalse(d[1]['discovery_candidate'])
+        self.assertNotIn('validation_r_h6',d[1])                                   # 후보 아니면 validation 계산 안 함
+        self.assertTrue(d[2]['discovery_candidate']);self.assertFalse(d[2]['validation_passed'])
+        for k in (3,4):self.assertFalse(d[k]['discovery_bh_passed']);self.assertNotIn('discovery_delta_ci_low',d[k])
+        self.assertEqual(d[0]['discovery_n_h6'],16*6);self.assertEqual(d[0]['discovery_groups_h6'],16)   # [1,3]·H6·discovery 행만
+        rnd=next(r for r in out if r['outcome']=='random')
+        self.assertEqual(rnd['discovery_n_h6'],16*6)
+    def test_cluster_robust_p_accounts_for_within_group_correlation(self):
+        from scipy.stats import pearsonr
+        from centaur_pipeline.discovery import _cluster_robust_corr
+        rng=np.random.default_rng(1);G,per=12,40;g=np.repeat(np.arange(G),per)
+        shared=rng.normal(size=G)
+        x=shared[g]+rng.normal(scale=.3,size=G*per)
+        y=.3*shared[g]+rng.normal(size=G)[g]+rng.normal(size=G*per)
+        r,p,n_groups=_cluster_robust_corr((x-x.mean())[:,None],y-y.mean(),g.astype(str))
+        self.assertEqual(n_groups,G)
+        self.assertAlmostEqual(float(r[0]),float(pearsonr(x,y).statistic),places=10)
+        self.assertGreater(float(p[0]),float(pearsonr(x,y).pvalue)*100)
+        with self.assertRaises(ValueError):_cluster_robust_corr(x[:,None],y,np.array(['a']*len(y)))
+    def test_holm_adjustment(self):
+        from centaur_pipeline.discovery import holm
+        np.testing.assert_allclose(holm([.01,.04,.03,.005]),[.03,.06,.06,.02])
+        self.assertEqual(len(holm([])),0)
     def test_paired_behavior_summary_requires_final_split_and_keeps_proxy_note(self):
         from centaur_pipeline.behavior import summarize_paired_rows
         row={'split':'Final Steering Evaluation','participant_group_id':'p1','human_choice':'A',
@@ -343,5 +588,99 @@ class StatisticalAndManifestTests(unittest.TestCase):
                 m=p.with_suffix(p.suffix+'.manifest.json');m.write_text(json.dumps(base));mans.append(m)
             out=d/'merged.csv';res=merge_result_shards(paths,out,mans);self.assertEqual(res['row_count'],2)
             with paths[1].open('a') as f:pass
+    def test_merged_baseline_manifest_is_steering_compatible_and_non_overwriting(self):
+        from centaur_pipeline.provenance import file_sha256,fingerprint
+        from result_storage import RESULT_FIELDS
+        spec=importlib.util.spec_from_file_location('test_steering_runner_for_merge',ROOT/'tests/test_steering_runner.py')
+        steering_tests=importlib.util.module_from_spec(spec);spec.loader.exec_module(steering_tests)
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);contexts=d/'contexts.csv';contexts.write_text('unique_prompt_id,split\np1,Feature Validation\n')
+            inputs={'contexts_csv_sha256':file_sha256(contexts),'filtered_ids_and_split_sha256':'split-hash'}
+            paths=[];manifests=[];source_fingerprints=[]
+            common={'model_id':'model','model_revision':'rev','dtype':'bfloat16','device':'cuda',
+                'model_sharding':'two-gpu','prefill_mode':'chunked','prefill_chunk_size':128,
+                'model_device_map':{'model.embed_tokens':'0'},'num_shards':2}
+            for shard in range(2):
+                config={**common,'shard_index':shard}
+                manifest=make_run_manifest(config,inputs,run_id=f'run{shard}')
+                manifest['experiment_fingerprint']=fingerprint({'config':common,'input_fingerprints':inputs})
+                source_fingerprints.append(manifest['config_fingerprint'])
+                path=d/f'shard{shard}.csv';paths.append(path)
+                with path.open('w',newline='',encoding='utf-8') as f:
+                    writer=csv.DictWriter(f,fieldnames=RESULT_FIELDS);writer.writeheader()
+                    row={key:'' for key in RESULT_FIELDS};row.update(unique_prompt_id=f'p{shard}',
+                        prompt_variant='full_prefix',split='Feature Validation',model_id='model',
+                        model_revision='rev',dtype='bfloat16',config_fingerprint=manifest['config_fingerprint'])
+                    writer.writerow(row)
+                m=path.with_suffix(path.suffix+'.manifest.json');m.write_text(json.dumps(manifest));manifests.append(m)
+            output=d/'baseline.csv'
+            merge_result_shards(paths,output,manifests)
+            merged_manifest_path=output.with_suffix(output.suffix+'.manifest.json')
+            merged=json.loads(merged_manifest_path.read_text())
+            self.assertEqual(merged['merged_source_config_fingerprints'],source_fingerprints)
+            runner=steering_tests.load_runner()
+            verified,_=runner.validate_baseline_manifest(output,inputs['contexts_csv_sha256'],{
+                'model_id':'model','model_revision':'rev','dtype':'bfloat16','device':'cuda',
+                'model_sharding':'two-gpu','prefill_mode':'chunked','prefill_chunk_size':128,
+                'model_device_map':{'model.embed_tokens':'0'}})
+            self.assertEqual(verified['manifest_fingerprint'],merged['manifest_fingerprint'])
+            tampered=dict(merged);tampered['merged_source_config_fingerprints']=['untrusted']
+            merged_manifest_path.write_text(json.dumps(tampered))
+            with self.assertRaisesRegex(ValueError,'Merged baseline shard provenance'):
+                runner.validate_baseline_manifest(output,inputs['contexts_csv_sha256'],{})
+            merged_manifest_path.write_text(json.dumps(merged))
+            original=output.read_bytes()
+            with self.assertRaises(FileExistsError):merge_result_shards(paths,output,manifests)
+            self.assertEqual(output.read_bytes(),original)
+
+class WilsonFitValidationTests(unittest.TestCase):
+    def test_equal_information_group_reports_alpha_as_not_identifiable(self):
+        rng=np.random.default_rng(3);x=rng.choice([-8,-4,4,8],60).astype(float);y=(x>0).astype(float)
+        fit=fit_wilson_model(x,np.zeros(60),np.zeros(60),y)
+        self.assertIsNone(fit['alpha_information_bonus']);self.assertFalse(fit['alpha_identifiable'])
+        self.assertIsNone(fit['side_bias']);self.assertFalse(fit['side_bias_identifiable'])
+        self.assertGreater(fit['sigma_decision_noise_scale'],0)
+    def test_non_finite_or_all_zero_covariates_are_rejected(self):
+        y=np.array([1.,0.,1.,0.])
+        with self.assertRaises(ValueError):fit_wilson_model([1.,np.nan,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y)
+        with self.assertRaises(ValueError):fit_wilson_model([0.]*4,[0.]*4,[0.]*4,y)
+        with self.assertRaises(ValueError):fit_wilson_model([1.,-1.,2.,3.],[1.,-1.,1.,-1.],[0.]*4,y,expected_probabilities=[.5,np.nan,.5,.5])
+
+    def run_fit_script(self,rows,*extra):
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);src=d/'rows.csv';out=d/'fit.json'
+            with src.open('w',newline='',encoding='utf-8') as f:
+                w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+            res=subprocess.run([sys.executable,str(ROOT/'scripts/fit_wilson_model.py'),'--input',str(src),'--output',str(out),*extra],capture_output=True,text=True)
+            return res,(json.loads(out.read_text()) if out.exists() else None)
+    def synthetic_rows(self):
+        rng=np.random.default_rng(11);rows=[]
+        for i in range(400):
+            cond='[1,3]' if i%2 else '[2,2]';dr=float(rng.choice([-8,-4,4,8]));di=float(rng.choice([-2,2])) if cond=='[1,3]' else 0.0
+            p=1/(1+math.exp(-(dr-3*(di/2))/5));choice='A' if rng.random()<p else 'B'
+            rows.append({'unique_prompt_id':f'p{i}','participant_group_id':'g1','horizon':'6','information_condition':cond,
+                         'reward_mean_difference':str(dr),'information_difference':str(di),'target_human_choice':choice,
+                         'arm_a_original_label':'A','arm_b_original_label':'B','arm_a_branch_probability_restricted':str(round(p,4))})
+        return rows
+    def test_fit_script_reports_equal_information_alpha_as_null(self):
+        res,data=self.run_fit_script(self.synthetic_rows())
+        self.assertEqual(res.returncode,0,res.stderr)
+        by_cond={f['group_key']['information_condition']:f for f in data['fits']}
+        self.assertIsNone(by_cond['[2,2]']['fit']['alpha_information_bonus'])
+        # True bonus is +3 toward the arm with fewer samples; guards the n_A-n_B sign conversion.
+        self.assertGreater(by_cond['[1,3]']['fit']['alpha_information_bonus'],0)
+        self.assertFalse(data['side_difference_present']);self.assertIsNone(by_cond['[1,3]']['fit']['side_bias'])
+        res,data=self.run_fit_script(self.synthetic_rows(),'--target','expected')
+        self.assertEqual(res.returncode,0,res.stderr)
+    def test_fit_script_rejects_missing_columns_and_values(self):
+        rows=self.synthetic_rows()
+        res,data=self.run_fit_script([{k:v for k,v in r.items() if k!='reward_mean_difference'} for r in rows])
+        self.assertNotEqual(res.returncode,0);self.assertIn('missing required columns',res.stderr);self.assertIsNone(data)
+        rows[5]['information_difference']='';rows[7]['reward_mean_difference']='nan'
+        res,data=self.run_fit_script(rows)
+        self.assertNotEqual(res.returncode,0);self.assertIn('2 invalid value',res.stderr);self.assertIsNone(data)
+        rows=self.synthetic_rows();rows[0]['target_human_choice']='Z'
+        res,data=self.run_fit_script(rows)
+        self.assertNotEqual(res.returncode,0);self.assertIn('neither arm label',res.stderr)
 
 if __name__=='__main__':unittest.main(verbosity=2)

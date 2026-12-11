@@ -61,3 +61,26 @@ def write_or_validate_manifest(path: str | Path, manifest: dict[str, Any]) -> No
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+def write_or_validate_run_lock(path: str | Path, config: dict[str, Any], inputs: dict[str, str]) -> dict[str, Any]:
+    """Lock a multi-stage output directory to exact config, inputs, and code.
+
+    If outputs already exist without this lock, fail closed instead of attaching a
+    new manifest to artifacts whose provenance is unknown.
+    """
+    path = Path(path)
+    manifest = {"schema_version": 1, "config": config, "config_fingerprint": fingerprint(config),
+        "input_fingerprints": inputs}
+    manifest["manifest_fingerprint"] = fingerprint(manifest)
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        if old != manifest:
+            raise ValueError("Run directory manifest mismatch against requested config/inputs; use a fresh output directory to preserve existing files")
+        return old
+    if path.parent.exists() and any(path.parent.iterdir()):
+        raise ValueError(f"Run directory already contains outputs but has no manifest: {path.parent}; use a fresh output directory")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return manifest

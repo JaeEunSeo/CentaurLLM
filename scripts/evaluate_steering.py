@@ -16,18 +16,112 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "artifacts" / "minitaur_baseline"))
 from centaur_pipeline.sae import SparseAutoencoder
 from centaur_pipeline.steering import SAESteeringHook
-from centaur_pipeline.provenance import fingerprint
-from evaluate_minitaur_baseline import _load_model, score_choice_pair, VARIANTS
+from centaur_pipeline.provenance import file_sha256, fingerprint
+from evaluate_minitaur_baseline import (_load_model, score_choice_pair, VARIANTS,
+    validate_candidate_boundary)
+from choice_probability import first_divergence
+from model_sharding import model_input_device,reset_gpu_memory_stats,gpu_memory_report
 from result_storage import RESULT_FIELDS, ResultSink
 
 
-def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit=0):
-    """Select matched, non-Psych-101 rows from the protected final split only."""
-    selected = [r for r in contexts.values() if r.get("split") == "Final Steering Evaluation"
+FINAL_SPLIT = "Final Steering Evaluation"
+# Feature Validation is allowed for selection-time measurements (e.g. SAE splice-in
+# KL/CE, strength choice) so they never touch the final held-out split.
+STEERING_SPLITS = (FINAL_SPLIT, "Feature Validation")
+
+
+def select_eligible_steering_contexts(contexts, baselines, prompt_variant, limit=0, split=FINAL_SPLIT):
+    """Select matched, non-Psych-101 rows from one protected evaluation split."""
+    if split not in STEERING_SPLITS:
+        raise ValueError(f"Steering split must be one of {STEERING_SPLITS}, got {split!r}")
+    selected = [r for r in contexts.values() if r.get("split") == split
                 and str(r.get("is_psych101_test", "")).lower() not in {"true", "1", "yes"}
                 and str(r.get("is_exact_test_provenance_transcript", "")).lower() not in {"true", "1", "yes"}
                 and (r["unique_prompt_id"], prompt_variant) in baselines]
     return selected[:limit] if limit else selected
+
+
+def additive_reference(sae, checkpoint, feature_ids, statistic="max"):
+    """Per-feature scale for --mode add, from feature_stats over SAE Training.
+
+    Returns (reference latent values, residual L2 norm moved per unit strength for each
+    feature). Refuses features that never fired on the SAE Training split.
+    """
+    stats = checkpoint.get("feature_stats")
+    if not stats or statistic not in stats:
+        raise ValueError(f"SAE checkpoint has no feature_stats[{statistic!r}]; retrain with the current scripts/train_sae.py")
+    ids = torch.as_tensor(feature_ids, dtype=torch.long)
+    ref = torch.as_tensor(stats[statistic], dtype=torch.float32)[ids]
+    bad = [f for f, v in zip(feature_ids, ref.tolist()) if not math.isfinite(v) or v <= 0]
+    if bad:
+        raise ValueError(f"Features {bad} have no positive feature_stats[{statistic!r}] (never fired on SAE Training rows)")
+    scale = checkpoint.get("normalization", {}).get("scale")
+    scale = torch.ones(sae.input_dim) if scale is None else torch.as_tensor(scale, dtype=torch.float32).cpu()
+    columns = sae.decoder.weight.detach().float().cpu()[:, ids]            # [input_dim, n_features]
+    residual_per_unit = ref * (scale[:, None] * columns).norm(dim=0)
+    return ref, residual_per_unit
+
+
+def check_intervention_step(token_position, branch_index):
+    """Opening-delimiter intervention must predict the first diverging choice token."""
+    if token_position == "opening_delimiter" and branch_index != 1:
+        raise ValueError(f"Candidates share {branch_index} prefix tokens; the intervened ' <<' step is not "
+                         "the branch step. Use candidates that differ right after the opening delimiter.")
+
+
+def paired_branch_kl(baseline_probability_a, steered_probability_a, eps=1e-12):
+    """KL(baseline || steered) between the two-way restricted branch distributions (nats)."""
+    p = min(max(float(baseline_probability_a), eps), 1 - eps)
+    q = min(max(float(steered_probability_a), eps), 1 - eps)
+    return p * math.log(p / q) + (1 - p) * math.log((1 - p) / (1 - q))
+
+
+def validate_baseline_manifest(baseline_path, contexts_fingerprint, expected_settings):
+    """Validate evaluator or merged-shard provenance before Steering consumes a CSV."""
+    baseline_path = Path(baseline_path)
+    manifest_path = baseline_path.with_suffix(baseline_path.suffix + ".manifest.json")
+    if not manifest_path.is_file():
+        raise ValueError("Baseline run manifest is required to verify matched execution settings")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    config = manifest.get("config")
+    if not isinstance(config, dict):
+        raise ValueError("Baseline manifest has no execution config")
+    if manifest.get("config_fingerprint") != fingerprint(config):
+        raise ValueError("Baseline manifest config fingerprint is invalid")
+    signed = {key: manifest.get(key) for key in (
+        "schema_version", "config", "config_fingerprint", "input_fingerprints", "git_commit", "synthetic_mode")}
+    if manifest.get("manifest_fingerprint") != fingerprint(signed):
+        raise ValueError("Baseline manifest fingerprint is invalid")
+    if manifest.get("input_fingerprints", {}).get("contexts_csv_sha256") != contexts_fingerprint:
+        raise ValueError("Baseline contexts fingerprint differs from the supplied contexts file")
+    mismatches = {key: (config.get(key), value) for key, value in expected_settings.items()
+                  if config.get(key) != value}
+    if mismatches:
+        raise ValueError(f"Baseline and steering execution settings differ: {mismatches}")
+    source_config = manifest.get("source_experiment_config")
+    if source_config is None:
+        source_config = {key: value for key, value in config.items() if key != "shard_index"}
+    expected_experiment = fingerprint({"config": source_config,
+        "input_fingerprints": manifest.get("input_fingerprints", {})})
+    if manifest.get("experiment_fingerprint") != expected_experiment:
+        raise ValueError("Baseline experiment fingerprint is invalid")
+    allowed_row_fingerprints = set(manifest.get("merged_source_config_fingerprints", []))
+    if allowed_row_fingerprints:
+        merge_signed = {key: manifest.get(key) for key in (
+            "manifest_fingerprint", "experiment_fingerprint", "source_experiment_config",
+            "merged_source_config_fingerprints", "source_manifests")}
+        if manifest.get("merge_manifest_fingerprint") != fingerprint(merge_signed):
+            raise ValueError("Merged baseline shard provenance fingerprint is invalid")
+    if not allowed_row_fingerprints:
+        allowed_row_fingerprints = {manifest["config_fingerprint"]}
+    with baseline_path.open(encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        if "config_fingerprint" not in (reader.fieldnames or []):
+            raise ValueError("Baseline CSV has no row config fingerprints")
+        for row in reader:
+            if row.get("config_fingerprint") not in allowed_row_fingerprints:
+                raise ValueError("Baseline CSV contains a row whose config fingerprint is not in its manifest")
+    return manifest, manifest_path
 
 
 def main():
@@ -37,28 +131,46 @@ def main():
                    help="Completed baseline CSV for the same contexts and variant")
     p.add_argument("--checkpoint", required=True, type=Path)
     p.add_argument("--layer", required=True, type=int)
-    p.add_argument("--features", required=True, help="Comma-separated SAE feature IDs")
+    p.add_argument("--features", default="", help="Comma-separated SAE feature IDs (not used by reconstruction_only)")
     p.add_argument("--prompt-variant", choices=VARIANTS, default="full_prefix")
     p.add_argument("--model-id", default="marcelbinz/Llama-3.1-Minitaur-8B")
     p.add_argument("--revision", default="7e784a8933931f4e8a6954aa0d8dae5f5b0b764d")
-    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature"], required=True)
-    p.add_argument("--strength", type=float, default=0.0)
+    p.add_argument("--mode", choices=["amplify", "suppress", "ablate", "clamp_positive", "matched_random_feature",
+                                       "reconstruction_only", "add"], required=True,
+                   help="reconstruction_only replaces the residual with its SAE reconstruction (splice-in quality check)")
+    p.add_argument("--strength", type=float, default=0.0,
+                   help="amplify/suppress: multiplicative factor; add: multiple of --strength-reference")
+    p.add_argument("--strength-reference", choices=["max", "p99", "p90", "p50"], default="max",
+                   help="add mode: per-feature activation scale from the checkpoint's feature_stats")
     p.add_argument("--token-position", choices=["opening_delimiter", "prompt_last"], default="opening_delimiter",
                    help="Must match the position the SAE activations were extracted at")
+    p.add_argument("--split", choices=STEERING_SPLITS, default=FINAL_SPLIT,
+                   help="Feature Validation for selection-time checks; Final Steering Evaluation only for frozen settings")
     p.add_argument("--clamp-value", type=float)
     p.add_argument("--device", default="cuda")
     p.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    p.add_argument("--model-sharding", choices=["single", "two-gpu"], default="single")
+    p.add_argument("--prefill-mode", choices=["full", "chunked"], default="full")
+    p.add_argument("--prefill-chunk-size", type=int, default=512)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--local-files-only", action="store_true")
     a = p.parse_args()
+
+    if a.prefill_chunk_size < 1:
+        raise ValueError("--prefill-chunk-size must be at least 1")
+    if a.model_sharding == "two-gpu" and a.device != "cuda":
+        raise ValueError("Two-GPU mode requires --device cuda")
 
     if not a.contexts.is_file() or not a.baseline.is_file() or not a.checkpoint.is_file():
         raise FileNotFoundError("contexts, baseline, and SAE checkpoint must all exist")
     if a.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but unavailable; no model download attempted")
     feats = [int(v) for v in a.features.split(",") if v.strip()]
-    if not feats or len(set(feats)) != len(feats):
+    if a.mode == "reconstruction_only":
+        if feats or a.strength != 0:
+            raise ValueError("reconstruction_only takes no --features and requires --strength 0")
+    elif not feats or len(set(feats)) != len(feats):
         raise ValueError("--features must contain unique integer IDs")
 
     with a.contexts.open(encoding="utf-8", newline="") as f:
@@ -66,20 +178,20 @@ def main():
     with a.baseline.open(encoding="utf-8", newline="") as f:
         baselines = {(r["unique_prompt_id"], r["prompt_variant"]): r for r in csv.DictReader(f)}
     variant_column = VARIANTS[a.prompt_variant]
-    selected = select_eligible_steering_contexts(contexts, baselines, a.prompt_variant, a.limit)
+    selected = select_eligible_steering_contexts(contexts, baselines, a.prompt_variant, a.limit, a.split)
     if not selected:
-        raise ValueError("No eligible Final Steering Evaluation contexts overlap the baseline; refusing empty or non-held-out steering")
+        raise ValueError(f"No eligible {a.split} contexts overlap the baseline; refusing empty or non-held-out steering")
     for r in selected:
         b=baselines[(r["unique_prompt_id"],a.prompt_variant)]
         if b.get("model_id")!=a.model_id or b.get("model_revision")!=a.revision:
             raise ValueError(f"Baseline model/revision mismatch for {r['unique_prompt_id']}")
-        if b.get("split")!="Final Steering Evaluation":
-            raise ValueError(f"Baseline row is not final evaluation data: {r['unique_prompt_id']}")
+        if b.get("split")!=a.split:
+            raise ValueError(f"Baseline row is not {a.split} data: {r['unique_prompt_id']}")
 
     ckpt = torch.load(a.checkpoint, map_location="cpu", weights_only=False)
     conf = ckpt["config"]
     sae = SparseAutoencoder(conf["input_dim"], conf["dictionary_size"], conf.get("top_k"), conf.get("l1_coefficient", 0.0))
-    sae.load_state_dict(ckpt["model"]); sae.to(a.device).eval()
+    sae.load_state_dict(ckpt["model"])
     norm = ckpt.get("normalization", {})
     center = norm.get("center"); scale = norm.get("scale")
     hook_kwargs = {"normalization_center": center, "normalization_scale": scale}
@@ -87,11 +199,33 @@ def main():
         if a.clamp_value is None:
             raise ValueError("clamp_positive requires a validation-derived --clamp-value")
         hook_kwargs["clamp_value"] = a.clamp_value
+    strength_units = {}
+    if a.mode == "add":
+        ref, residual_per_unit = additive_reference(sae, ckpt, feats, a.strength_reference)
+        hook_kwargs["add_reference"] = ref
+        # Report the same strength in latent and residual units (one entry per feature).
+        strength_units = {"strength_reference": a.strength_reference,
+                          "latent_delta": [a.strength * v for v in ref.tolist()],
+                          "residual_delta_l2": [abs(a.strength) * v for v in residual_per_unit.tolist()]}
     model, tokenizer = _load_model(a.model_id, a.revision, a.device,
-        torch.bfloat16 if a.dtype == "bfloat16" else torch.float16, a.local_files_only, "sdpa")
+        torch.bfloat16 if a.dtype == "bfloat16" else torch.float16, a.local_files_only, "sdpa",
+        model_sharding=a.model_sharding)
     layers = getattr(getattr(model, "model", None), "layers", None)
     if layers is None or not 0 <= a.layer < len(layers):
         raise ValueError(f"Layer {a.layer} is unavailable in loaded model")
+    input_device = model_input_device(model)
+    model_device_map = getattr(model, "hf_device_map", None)
+    if model_device_map is not None:
+        model_device_map = {key: str(value) for key, value in model_device_map.items()}
+    layer_device = next(layers[a.layer].parameters()).device
+    sae.to(device=layer_device, dtype=torch.float32).eval()
+    if a.model_sharding == "two-gpu":
+        active_gpu_indices = [0, 1]
+    elif a.device.startswith("cuda"):
+        active_gpu_indices = [input_device.index if input_device.index is not None else torch.cuda.current_device()]
+    else:
+        active_gpu_indices = []
+    gpu_memory_peaks = gpu_memory_report(active_gpu_indices)
     delimiter_ids = tokenizer(" <<", add_special_tokens=False).input_ids
     if a.token_position == "opening_delimiter" and len(delimiter_ids) != 1:
         raise ValueError(f"Opening delimiter must be one token, got {delimiter_ids}")
@@ -105,11 +239,24 @@ def main():
         if have != want:
             raise ValueError(f"--{key.replace('_', '-')} {want!r} differs from the SAE checkpoint's {key} {have!r}")
 
-    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta"]
-    sink = ResultSink(a.output, fields)
+    contexts_fingerprint = file_sha256(a.contexts)
+    expected_baseline_settings = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype,
+        "device": a.device, "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
+        "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
+        "model_device_map": model_device_map}
+    baseline_manifest, baseline_manifest_path = validate_baseline_manifest(
+        a.baseline, contexts_fingerprint, expected_baseline_settings)
+
+    fields = RESULT_FIELDS + ["intervention_mode", "intervention_strength", "feature_ids", "sae_checkpoint_sha256", "paired_baseline_probability", "probability_delta", "paired_branch_kl"]
     run_info = {"model_id": a.model_id, "model_revision": a.revision, "dtype": a.dtype, "device": a.device,
-                "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "features": feats,
+                "model_sharding": a.model_sharding, "prefill_mode": a.prefill_mode,
+                "prefill_chunk_size": a.prefill_chunk_size if a.prefill_mode == "chunked" else None,
+                "model_device_map": model_device_map, "input_device": str(input_device),
+                "split": a.split, "layer": a.layer, "token_position": a.token_position, "mode": a.mode, "strength": a.strength, "strength_units": strength_units, "features": feats,
                 "prompt_variant": a.prompt_variant, "sae_config": conf,
+                "input_fingerprints": {"contexts_csv_sha256": contexts_fingerprint,
+                    "baseline_csv_sha256": file_sha256(a.baseline),
+                    "sae_checkpoint_sha256": file_sha256(a.checkpoint)},
                 "context_ids": [r["unique_prompt_id"] for r in selected]}
     manifest_path = a.output.with_suffix(a.output.suffix + ".run.json")
     if a.output.exists() and a.output.stat().st_size and not manifest_path.exists():
@@ -120,6 +267,7 @@ def main():
     if not manifest_path.exists():
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    sink = ResultSink(a.output, fields)
 
     try:
         for n, r in enumerate(selected, 1):
@@ -128,6 +276,8 @@ def main():
                 continue
             started = time.time()
             try:
+                if active_gpu_indices:
+                    reset_gpu_memory_stats(active_gpu_indices)
                 # Intervene on exactly one forward pass: the prompt prefill's final token
                 # (prompt_last) or the shared " <<" step whose logits give the choice
                 # (opening_delimiter). Later candidate-token forwards are not modified.
@@ -135,14 +285,38 @@ def main():
                     for cand in (r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"]):
                         if tokenizer(cand, add_special_tokens=False).input_ids[:1] != delimiter_ids:
                             raise ValueError(f"Candidate {cand!r} does not start with the opening delimiter token")
+                prompt_ids, candidate_ids_a = validate_candidate_boundary(tokenizer, r[variant_column],
+                    r["candidate_continuation_arm_a"])
+                prompt_ids_b, candidate_ids_b = validate_candidate_boundary(tokenizer, r[variant_column],
+                    r["candidate_continuation_arm_b"])
+                if prompt_ids != prompt_ids_b:
+                    raise ValueError("Candidate prompt token IDs differ")
+                branch_index = first_divergence(candidate_ids_a, candidate_ids_b)
+                check_intervention_step(a.token_position, branch_index)
+                prefill_calls = (math.ceil(len(prompt_ids) / a.prefill_chunk_size)
+                    if a.prefill_mode == "chunked" else 1)
+                expected_hook_call = (prefill_calls - 1 if a.token_position == "prompt_last"
+                    else prefill_calls + branch_index - 1)
                 with SAESteeringHook(model, a.layer, sae, feats, a.mode, a.strength, token_index=-1,
-                                     apply_on_call=1 if a.token_position == "opening_delimiter" else 0, **hook_kwargs):
+                                     apply_on_call=expected_hook_call, **hook_kwargs) as steering_hook:
                     score = score_choice_pair(model, tokenizer, r[variant_column],
                         r["candidate_continuation_arm_a"], r["candidate_continuation_arm_b"],
-                        a.device, model.config.max_position_embeddings)
+                        input_device, model.config.max_position_embeddings,
+                        prefill_mode=a.prefill_mode, prefill_chunk_size=a.prefill_chunk_size)
+                steering_hook.assert_applied_once(expected_hook_call)
+                if score["branch_index"] != branch_index or score["prefill_forward_count"] != prefill_calls:
+                    raise RuntimeError("Steering target position disagrees with the scoring branch/prefill trace")
+                for gpu_name, stats in gpu_memory_report(active_gpu_indices).items():
+                    previous = gpu_memory_peaks.setdefault(gpu_name, {})
+                    for metric, value in stats.items():
+                        previous[metric] = max(previous.get(metric, 0), value)
                 b = baselines[key]
                 base_p = float(b["arm_a_branch_probability_restricted"])
                 p_a = float(score["branch_probability_a"])
+                neutral_zero_strength_modes = {"amplify", "suppress", "add", "matched_random_feature"}
+                if (a.mode in neutral_zero_strength_modes and a.strength == 0
+                        and abs(p_a - base_p) > 1e-5):
+                    raise RuntimeError(f"Zero-strength steering diverged from matched baseline by {abs(p_a-base_p):.3g}")
                 label_a, label_b = r["arm_a_original_label"], r["arm_b_original_label"]
                 human = r["target_human_choice"]
                 more = r.get("more_informative_arm") or ""
@@ -171,7 +345,8 @@ def main():
                     "inference_seconds": time.time()-started, "inference_status": "ok",
                     "intervention_mode": a.mode, "intervention_strength": a.strength, "feature_ids": json.dumps(feats),
                     "sae_checkpoint_sha256": __import__("hashlib").sha256(a.checkpoint.read_bytes()).hexdigest(),
-                    "paired_baseline_probability": base_p, "probability_delta": p_a-base_p})
+                    "paired_baseline_probability": base_p, "probability_delta": p_a-base_p,
+                    "paired_branch_kl": paired_branch_kl(base_p, p_a)})
                 sink.write(row)
             except Exception as exc:
                 err = a.output.with_name(a.output.stem + "_failed.jsonl")
@@ -182,7 +357,8 @@ def main():
                 print(f"scored {n}/{len(selected)} contexts", flush=True)
     finally:
         sink.close()
-    print(json.dumps({"status": "complete", "contexts": len(selected), "completed": len(sink.completed), "manifest": str(manifest_path)}, indent=2))
+    print(json.dumps({"status": "complete", "contexts": len(selected), "completed": len(sink.completed),
+                      "manifest": str(manifest_path), "gpu_memory_peaks_by_device": gpu_memory_peaks}, indent=2))
 
 if __name__ == "__main__":
     main()
